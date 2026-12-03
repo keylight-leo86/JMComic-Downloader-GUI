@@ -17,8 +17,9 @@ pub const DEFAULT_UI_SCALE: f32 = 1.0;
 pub const MIN_UI_SCALE: f32 = 0.8;
 pub const MAX_UI_SCALE: f32 = 2.0;
 
-/// 缩放基准：界面上的 100% 实际按 1.25 倍渲染（即旧版本的 125%）。
-pub const UI_BASE_SCALE: f32 = 1.25;
+/// 缩放基准：100% 直接对齐 Windows 原生 DPI（zoom_factor = 1.0），保证字体像素级锐利；
+/// 视觉大小由控件与字号本身决定，避免非整数缩放倍率造成文字发虚。
+pub const UI_BASE_SCALE: f32 = 1.0;
 
 /// 把缩放值收敛到合法范围，并按 5% 对齐。
 pub fn normalize_ui_scale(scale: f32) -> f32 {
@@ -98,6 +99,8 @@ pub struct Settings {
     pub theme: String,
     /// 界面缩放（字号比例），1.0 表示 100%
     pub ui_scale: f32,
+    /// 启动时自动静默检查新版本
+    pub auto_check_update: bool,
 }
 
 impl Default for Settings {
@@ -115,6 +118,7 @@ impl Default for Settings {
             option: String::new(),
             theme: "auto".to_string(),
             ui_scale: DEFAULT_UI_SCALE,
+            auto_check_update: true,
         }
     }
 }
@@ -250,12 +254,12 @@ mod tests {
     }
 
     #[test]
-    fn effective_zoom_uses_125_percent_baseline() {
-        assert_eq!(effective_zoom(1.0), 1.25);
-        assert_eq!(effective_zoom(1.25), 1.5625);
-        assert_eq!(effective_zoom(1.5), 1.875);
-        assert_eq!(effective_zoom(2.0), 2.5);
-        assert_eq!(effective_zoom(0.8), 1.0);
+    fn effective_zoom_aligns_with_native_dpi() {
+        assert_eq!(effective_zoom(1.0), 1.0);
+        assert_eq!(effective_zoom(1.25), 1.25);
+        assert_eq!(effective_zoom(1.5), 1.5);
+        assert_eq!(effective_zoom(2.0), 2.0);
+        assert_eq!(effective_zoom(0.8), 0.8);
     }
 
     #[test]

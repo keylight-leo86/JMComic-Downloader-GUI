@@ -19,6 +19,6 @@
    ```
 
 4. 修改公开功能时同步更新 `README.md`。
-5. 修改第三方依赖时同步检查 `THIRD_PARTY_NOTICES.md`。
+5. 修改第三方依赖时同步检查 `docs/THIRD_PARTY_NOTICES.md`。
 
 本项目是上游 `JMComic-Crawler-Python` 的非官方衍生版本（Rust 重写）。上游通用问题应先确认是否能在原项目复现；本项目的下载链路、GUI、PDF 和浏览器扩展问题可在本仓库报告。

@@ -1,7 +1,5 @@
 //! 统一错误类型。
 
-use std::path::PathBuf;
-
 #[derive(Debug, thiserror::Error)]
 pub enum JmError {
     #[error("网络请求失败: {0}")]
@@ -37,14 +35,6 @@ impl JmError {
 }
 
 pub type Result<T> = std::result::Result<T, JmError>;
-
-/// 给 IO 错误补充路径上下文。
-pub fn io_ctx(path: &PathBuf, err: std::io::Error) -> JmError {
-    JmError::Io(std::io::Error::new(
-        err.kind(),
-        format!("{} ({})", err, path.display()),
-    ))
-}
 
 /// 只保留 ASCII 可打印字符的安全错误描述（避免日志出现控制字符）。
 pub fn brief(err: &JmError) -> String {

@@ -1,6 +1,6 @@
 [package]
 name = "jmcomic-downloader-gui"
-version = "2.1.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.82"
 description = "High-throughput JMComic downloader (Rust) with lossless PDF export and Windows GUI"
@@ -14,7 +14,7 @@ path = "src/lib.rs"
 [features]
 default = ["gui"]
 # 图形界面（eframe/egui）；纯 CLI 或服务端构建可用 --no-default-features 去掉
-gui = []
+gui = ["dep:eframe", "dep:rfd"]
 
 [[bin]]
 name = "jmcomic-downloader-gui"
@@ -49,14 +49,13 @@ flate2 = "1"
 regex = "1"
 unicode-normalization = "0.1"
 # --- errors & cli ---
-anyhow = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 # --- 本地时间（日志时间戳）---
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-# --- desktop gui ---
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
-rfd = "0.15"
+# --- desktop gui（可选，启用 gui feature 时编译）---
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"], optional = true }
+rfd = { version = "0.15", optional = true }
 # --- 高性能分配器（图片解码/编码有大量小块分配）---
 mimalloc = "0.1"
 

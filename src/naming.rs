@@ -1,6 +1,7 @@
 //! 车号解析与文件名清洗（对照 `jmcomic_gui.py` 中的 `parse_ids` / `safe_pdf_stem`）。
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
@@ -8,11 +9,21 @@ use unicode_normalization::UnicodeNormalization;
 use crate::error::{JmError, Result};
 use crate::types::{Album, Photo};
 
-/// 把用户输入拆分为去重后的车号列表。
+fn album_path_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)/(?:album|photo)/(?:\?id=)?(\d+)").expect("valid regex"))
+}
+
+fn id_query_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)[?&]id=(\d+)").expect("valid regex"))
+}
+
+/// 把用户输入拆分为去重后的车号列表，同时返回被去重的数量。
 ///
 /// 支持：`1455254`、`JM1455254`、`A1455254`、`P1455254`、
 /// `https://.../album/1455254`、`https://...?id=1455254`。
-pub fn parse_ids(raw: &str) -> Result<Vec<String>> {
+pub fn parse_ids_with_stats(raw: &str) -> Result<(Vec<String>, usize)> {
     let tokens: Vec<&str> = raw
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；'))
         .map(str::trim)
@@ -23,11 +34,12 @@ pub fn parse_ids(raw: &str) -> Result<Vec<String>> {
         return Err(JmError::Msg("请至少输入一个 JM 车号或链接".to_string()));
     }
 
-    let album_path = Regex::new(r"(?i)/(?:album|photo)/(?:\?id=)?(\d+)").expect("valid regex");
-    let id_query = Regex::new(r"(?i)[?&]id=(\d+)").expect("valid regex");
+    let album_path = album_path_regex();
+    let id_query = id_query_regex();
 
     let mut result = Vec::with_capacity(tokens.len());
     let mut seen = HashSet::with_capacity(tokens.len());
+    let mut duplicates = 0usize;
 
     for token in tokens {
         let mut value: &str = token;
@@ -65,10 +77,17 @@ pub fn parse_ids(raw: &str) -> Result<Vec<String>> {
         let normalized = strip_leading_zeros(value);
         if seen.insert(normalized.clone()) {
             result.push(normalized);
+        } else {
+            duplicates += 1;
         }
     }
 
-    Ok(result)
+    Ok((result, duplicates))
+}
+
+/// 把用户输入拆分为去重后的车号列表。
+pub fn parse_ids(raw: &str) -> Result<Vec<String>> {
+    parse_ids_with_stats(raw).map(|(ids, _)| ids)
 }
 
 fn is_ascii_digits(text: &str) -> bool {

@@ -6,7 +6,7 @@
 
 | 项目 | 用途 | 许可证/说明 |
 | --- | --- | --- |
-| JMComic-Crawler-Python / jmcomic 2.7.2 | 协议、解析规则与业务逻辑的上游来源 | MIT；原始版权和许可证见 `LICENSE`、`UPSTREAM.md` |
+| JMComic-Crawler-Python / jmcomic 2.7.2 | 协议、解析规则与业务逻辑的上游来源 | MIT；原始版权和许可证见 `LICENSE`、`docs/UPSTREAM.md` |
 
 Rust 版按上游协议与算法重新实现（请求签名、AES 响应解密、图片竖切、目录规则等），不再直接依赖上游 Python 代码。
 
@@ -28,7 +28,7 @@ Rust 版按上游协议与算法重新实现（请求签名、AES 响应解密�
 | rfd | 系统文件对话框 | MIT |
 | clap | 命令行解析 | MIT / Apache-2.0 |
 | chrono | 日志时间戳 | MIT / Apache-2.0 |
-| anyhow / thiserror | 错误处理 | MIT / Apache-2.0 |
+| thiserror | 错误类型派生 | MIT / Apache-2.0 |
 | mimalloc | 高性能内存分配器 | MIT |
 
 ## 已移除的依赖

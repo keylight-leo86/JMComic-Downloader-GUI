@@ -1,9 +1,11 @@
 //! JMComic Downloader GUI（Rust 版）入口。
 //!
 //! 用法：
-//! - 无参数：启动图形界面；
+//! - 无参数：启动图形界面（Windows 下无命令行黑框）；
 //! - `--cli --kind album --id 1455254 --output D:\下载`：命令行模式；
 //! - `--self-test`：离线自检（不联网）。
+
+#![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -90,7 +92,36 @@ struct Cli {
     image_domains: Vec<String>,
 }
 
+/// Windows 图形子系统下，如果用户带参数从终端运行（如 `--cli`/`--self-test`/`--help`），
+/// 则按需附着父控制台，让 stdout/stderr 正常打印；直接双击启动 GUI 时不会弹出黑框。
+#[cfg(all(windows, feature = "gui"))]
+fn attach_parent_console_if_needed() {
+    if std::env::args_os().len() <= 1 {
+        return;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+
+    unsafe {
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        // 若 stdout 已被管道/文件重定向则保持原句柄；仅在交互终端无句柄时附着父控制台
+        if stdout == 0 || stdout == INVALID_HANDLE_VALUE {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(all(windows, feature = "gui"))]
+    attach_parent_console_if_needed();
+
     let cli = Cli::parse();
 
     if cli.self_test {

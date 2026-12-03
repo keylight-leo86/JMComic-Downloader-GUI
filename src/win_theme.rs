@@ -36,21 +36,12 @@ impl ThemeMode {
 }
 
 /// 系统外观。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SystemAppearance {
     /// 是否深色模式（未取到注册表时按浅色处理）。
     pub dark: bool,
     /// 系统强调色（RGB）。
     pub accent: Option<(u8, u8, u8)>,
-}
-
-impl Default for SystemAppearance {
-    fn default() -> Self {
-        Self {
-            dark: false,
-            accent: None,
-        }
-    }
 }
 
 /// 解析 `reg query` 输出中的某个值。
@@ -138,15 +129,6 @@ pub fn detect() -> SystemAppearance {
         .filter(|(r, g, b)| !(*r < 8 && *g < 8 && *b < 8) && !(*r > 247 && *g > 247 && *b > 247));
 
     SystemAppearance { dark, accent }
-}
-
-/// 根据用户选择决定最终是否深色。
-pub fn resolve_dark(mode: ThemeMode) -> bool {
-    match mode {
-        ThemeMode::Light => false,
-        ThemeMode::Dark => true,
-        ThemeMode::Auto => detect().dark,
-    }
 }
 
 #[cfg(test)]

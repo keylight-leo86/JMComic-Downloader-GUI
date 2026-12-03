@@ -33,10 +33,6 @@ impl StopFlag {
     pub fn is_stopped(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
-
-    pub fn reset(&self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
 }
 
 /// 进度快照。

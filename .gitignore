@@ -27,6 +27,8 @@ build/
 *.png
 *.webp
 *.gif
+!docs/assets/
+!docs/assets/**
 
 # Runtime and local settings
 *.log

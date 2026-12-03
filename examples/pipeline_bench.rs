@@ -1,17 +1,11 @@
-//! 图片管线微基准：与 Python(Pillow) 版同口径对比。
+//! 图片管线微基准：测试快速直写、竖切解密重编码与 PDF 直嵌耗时。
 //!
-//! 单独运行（自动生成测试图片）：
+//! 运行（自动生成临时测试图片，可通过 `JM_BENCH_DIR` 指定复用目录）：
 //!     cargo run --release --example pipeline_bench
-//!
-//! 与 Python 基线共用同一批图片（推荐，结果严格可比）：
-//!     .\.venv\Scripts\python.exe rust\benchmarks\python_baseline.py --make-fixture %TEMP%\jm_bench_fixture
-//!     $env:JM_BENCH_DIR = "$env:TEMP\jm_bench_fixture"
-//!     cargo run --release --example pipeline_bench
-//!     .\.venv\Scripts\python.exe rust\benchmarks\python_baseline.py %TEMP%\jm_bench_fixture
 //!
 //! 三个场景：
-//! 1. 快速路径：无需解密、格式不变 → 直接写原始字节（Python 版仍会解码+重编码）；
-//! 2. 解密路径：竖切重排后编码为 WebP 无损（等价于 Pillow 的 crop/paste + save）；
+//! 1. 快速路径：无需解密、格式不变 → 直接写原始字节；
+//! 2. 解密路径：竖切重排后编码为 WebP 无损；
 //! 3. PDF：20 页 JPEG 直接嵌入（DCTDecode，无重编码）。
 
 use std::path::{Path, PathBuf};

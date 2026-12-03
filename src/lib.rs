@@ -26,6 +26,7 @@ pub mod pdf;
 pub mod selftest;
 pub mod settings;
 pub mod types;
+pub mod updater;
 pub mod win_theme;
 
 #[cfg(feature = "gui")]
