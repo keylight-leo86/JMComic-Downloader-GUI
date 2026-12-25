@@ -1,11 +1,12 @@
-//! HTTP 客户端构建：连接池、Cookie、代理、重试基础。
+//! HTTP 客户端构建：连接池、Cookie、代理（原生注册表读取 + 本地回环绕过）、重试基础。
 
 use std::time::Duration;
 
-use reqwest::Client;
+use reqwest::{Client, NoProxy};
 
 use crate::config::{PROXY_NONE, PROXY_SYSTEM};
 use crate::error::{JmError, Result};
+use crate::win_theme::win_reg;
 
 /// 代理配置解析结果（已规范化成 reqwest 可用的 URL）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +52,7 @@ pub fn normalize_proxy_url(text: &str) -> String {
     }
 }
 
-/// 读取系统代理：优先环境变量，其次 Windows 注册表 Internet Settings。
+/// 读取系统代理：优先环境变量，其次 Windows 注册表 Internet Settings（进程内原生读取）。
 pub fn detect_system_proxy() -> Option<String> {
     for key in [
         "HTTPS_PROXY",
@@ -110,51 +111,75 @@ pub fn parse_proxy_server(value: &str) -> Option<String> {
     Some(normalize_proxy_url(value))
 }
 
-#[cfg(windows)]
 fn detect_windows_proxy() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    let output = std::process::Command::new("reg")
-        .args(["query", key])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
+    const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let enabled = win_reg::read_hkcu_dword(INTERNET_SETTINGS, "ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
         return None;
     }
+    let server = win_reg::read_hkcu_string(INTERNET_SETTINGS, "ProxyServer")?;
+    parse_proxy_server(&server)
+}
 
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut enabled = false;
-    let mut server: Option<String> = None;
+/// 读取 Windows Internet Settings 中登记的代理地址（即使当前全局系统代理开关 `ProxyEnable == 0` 未勾选）。
+///
+/// 典型场景：用户平时开着 Clash / v2rayN 仅配合浏览器扩展分流（未勾选全局系统代理），
+/// 此时直连 GitHub 检查更新超时后，更新器可按需回退尝试该本机代理端口，不影响日常漫画直连下载。
+pub fn detect_configured_windows_proxy() -> Option<String> {
+    const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    if let Some(server) = win_reg::read_hkcu_string(INTERNET_SETTINGS, "ProxyServer") {
+        if let Some(parsed) = parse_proxy_server(&server) {
+            return Some(parsed);
+        }
+    }
+    // 兼容 PAC 模式（AutoConfigURL = http://127.0.0.1:port/pac...）
+    if let Some(pac) = win_reg::read_hkcu_string(INTERNET_SETTINGS, "AutoConfigURL") {
+        if let Some(host_port) = crate::html_client::host_from_url(&pac) {
+            if host_port.contains(':') {
+                return Some(normalize_proxy_url(&host_port));
+            }
+        }
+    }
+    None
+}
 
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("ProxyEnable") {
-            let value = rest.split_whitespace().last().unwrap_or("0");
-            enabled = value.trim() == "0x1" || value.trim() == "1";
-        } else if let Some(rest) = line.strip_prefix("ProxyServer") {
-            // ProxyServer    REG_SZ    127.0.0.1:7890
-            let mut parts = rest.split_whitespace();
-            let _reg_type = parts.next();
-            let value: Vec<&str> = parts.collect();
-            if !value.is_empty() {
-                server = Some(value.join(" "));
+/// 组装 `no_proxy` 规则：始终绕过本地回环地址，并合并环境变量 `NO_PROXY` 与 Windows `ProxyOverride`。
+fn build_no_proxy() -> Option<NoProxy> {
+    let mut rules: Vec<String> = vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "::1".to_string(),
+    ];
+
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            for item in val.split(',') {
+                let item = item.trim();
+                if !item.is_empty() {
+                    rules.push(item.to_string());
+                }
             }
         }
     }
 
-    if !enabled {
-        return None;
+    if let Some(override_raw) = win_reg::read_hkcu_string(
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        "ProxyOverride",
+    ) {
+        for item in override_raw.split(';') {
+            let item = item.trim();
+            if item.is_empty() || item.eq_ignore_ascii_case("<local>") {
+                continue;
+            }
+            // reqwest NoProxy 支持域名后缀（如 `.local`），去掉简单前导通配符 `*`
+            let cleaned = item.trim_start_matches('*');
+            if !cleaned.is_empty() {
+                rules.push(cleaned.to_string());
+            }
+        }
     }
-    server.as_deref().and_then(parse_proxy_server)
-}
 
-#[cfg(not(windows))]
-fn detect_windows_proxy() -> Option<String> {
-    None
+    NoProxy::from_string(&rules.join(","))
 }
 
 /// 构建共享的 HTTP 客户端。
@@ -162,22 +187,25 @@ fn detect_windows_proxy() -> Option<String> {
 /// 关键调优点：
 /// - `pool_max_idle_per_host(128)`：图片来自 CDN，需要更多长连接复用；
 /// - 开启 Cookie 存储：移动端 API 必须携带 cookies；
-/// - 开启 gzip/brotli 压缩。
+/// - 开启 gzip/brotli 压缩，并为代理默认配置本地回环 `no_proxy`。
 pub fn build_http_client(proxy_text: &str) -> Result<Client> {
     let mut builder = Client::builder()
         .cookie_store(true)
         .pool_max_idle_per_host(128)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::limited(10));
 
     match resolve_proxy(proxy_text) {
-        ProxySetting::None => {}
+        ProxySetting::None => {
+            builder = builder.no_proxy();
+        }
         ProxySetting::Url(url) => {
             let proxy = reqwest::Proxy::all(&url)
-                .map_err(|e| JmError::Msg(format!("代理配置无效 [{url}]: {e}")))?;
+                .map_err(|e| JmError::Msg(format!("代理配置无效 [{url}]: {e}")))?
+                .no_proxy(build_no_proxy());
             builder = builder.proxy(proxy);
         }
     }

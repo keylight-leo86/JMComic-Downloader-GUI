@@ -36,15 +36,14 @@ pub fn token_and_tokenparam(ts: i64, ver: &str, secret: &str) -> (String, String
     (token, tokenparam)
 }
 
-fn aes256_ecb_key(ts: i64, secret: &str) -> [u8; 32] {
-    let hex = md5_hex(&format!("{ts}{secret}"));
+fn aes256_ecb_key_with_prefix(ts_prefix: &str, secret: &str) -> [u8; 32] {
+    let hex = md5_hex(&format!("{ts_prefix}{secret}"));
     let mut key = [0u8; 32];
     key.copy_from_slice(hex.as_bytes());
     key
 }
 
-/// 解密接口返回值 `data`（base64 + AES-256-ECB），返回明文 JSON 字符串。
-pub fn decode_resp_data(data_b64: &str, ts: i64, secret: &str) -> Result<String> {
+fn decode_resp_data_inner(data_b64: &str, ts_prefix: &str, secret: &str) -> Result<String> {
     let payload = STANDARD
         .decode(data_b64.trim())
         .map_err(|e| JmError::Msg(format!("响应数据 base64 解码失败: {e}")))?;
@@ -56,11 +55,11 @@ pub fn decode_resp_data(data_b64: &str, ts: i64, secret: &str) -> Result<String>
         ));
     }
 
-    let key = aes256_ecb_key(ts, secret);
+    let key = aes256_ecb_key_with_prefix(ts_prefix, secret);
     let cipher =
         Aes256::new_from_slice(&key).map_err(|e| JmError::Msg(format!("AES 初始化失败: {e}")))?;
 
-    let mut buffer = payload.clone();
+    let mut buffer = payload;
     for block in buffer.chunks_exact_mut(16) {
         let block: &mut [u8; 16] = block
             .try_into()
@@ -68,34 +67,38 @@ pub fn decode_resp_data(data_b64: &str, ts: i64, secret: &str) -> Result<String>
         cipher.decrypt_block(block.into());
     }
 
-    // 去掉 PKCS#7 填充
+    // 严格校验并去除 PKCS#7 填充，避免错误密钥解出脏字节后静默截断
     let pad = *buffer.last().unwrap_or(&0) as usize;
-    let keep = if pad > 0 && pad <= 16 && pad <= buffer.len() {
-        buffer.len() - pad
-    } else {
-        buffer.len()
-    };
+    if pad == 0 || pad > 16 || pad > buffer.len() {
+        return JmError::msg("响应数据 PKCS#7 填充长度无效（可能密钥或时间戳不匹配）");
+    }
+    let keep = buffer.len() - pad;
+    if !buffer[keep..].iter().all(|&b| b as usize == pad) {
+        return JmError::msg("响应数据 PKCS#7 填充校验失败（可能密钥或时间戳不匹配）");
+    }
     buffer.truncate(keep);
 
     String::from_utf8(buffer).map_err(|e| JmError::Msg(format!("响应数据不是合法的 UTF-8: {e}")))
 }
 
-/// `decode_resp_data(data, ts='')`：用于域名服务器等无时间戳的响应。
-pub fn decode_resp_data_no_ts(data_b64: &str, secret: &str) -> Result<String> {
-    decode_resp_data(data_b64, 0, secret)
+/// 解密接口返回值 `data`（base64 + AES-256-ECB），返回明文 JSON 字符串。
+pub fn decode_resp_data(data_b64: &str, ts: i64, secret: &str) -> Result<String> {
+    decode_resp_data_inner(data_b64, &ts.to_string(), secret)
 }
 
-/// 加密接口响应体（`decode_resp_data` 的逆操作）。
-///
-/// 生产环境不会用到；保留该函数用于本地回环模拟与调试协议。
-pub fn encode_resp_data(plain: &str, ts: i64, secret: &str) -> Result<String> {
-    let key = aes256_ecb_key(ts, secret);
+/// `decode_resp_data(data, ts='')`：用于域名服务器等无时间戳的响应（密钥为 `md5(secret)` 而非 `md5("0" + secret)`）。
+pub fn decode_resp_data_no_ts(data_b64: &str, secret: &str) -> Result<String> {
+    decode_resp_data_inner(data_b64, "", secret)
+}
+
+fn encode_resp_data_inner(plain: &str, ts_prefix: &str, secret: &str) -> Result<String> {
+    let key = aes256_ecb_key_with_prefix(ts_prefix, secret);
     let cipher =
         Aes256::new_from_slice(&key).map_err(|e| JmError::Msg(format!("AES 初始化失败: {e}")))?;
 
     let mut buffer = plain.as_bytes().to_vec();
     let pad = 16 - (buffer.len() % 16);
-    buffer.extend(std::iter::repeat(pad as u8).take(pad));
+    buffer.extend(std::iter::repeat_n(pad as u8, pad));
 
     for block in buffer.chunks_exact_mut(16) {
         let block: &mut [u8; 16] = block
@@ -105,6 +108,16 @@ pub fn encode_resp_data(plain: &str, ts: i64, secret: &str) -> Result<String> {
     }
 
     Ok(STANDARD.encode(&buffer))
+}
+
+/// 加密接口响应体（`decode_resp_data` 的逆操作，用于本地回环模拟测试）。
+pub fn encode_resp_data(plain: &str, ts: i64, secret: &str) -> Result<String> {
+    encode_resp_data_inner(plain, &ts.to_string(), secret)
+}
+
+/// 无时间戳加密（`decode_resp_data_no_ts` 的逆操作，用于测试域名服务器解密）。
+pub fn encode_resp_data_no_ts(plain: &str, secret: &str) -> Result<String> {
+    encode_resp_data_inner(plain, "", secret)
 }
 
 #[cfg(test)]
@@ -127,25 +140,22 @@ mod tests {
 
     #[test]
     fn decode_roundtrip() {
-        let plain = r#"{"code":200,"data":"ok","name":"测试"}"#.as_bytes().to_vec();
-        // 手工构造 PKCS#7 填充并加密
-        let block_size = 16usize;
-        let pad = block_size - (plain.len() % block_size);
-        let mut padded = plain.to_vec();
-        padded.extend(std::iter::repeat(pad as u8).take(pad));
-
+        let plain = r#"{"code":200,"data":"ok","name":"测试"}"#;
         let ts = 1700566805;
-        let key = aes256_ecb_key(ts, "185Hcomic3PAPP7R");
-        let cipher = Aes256::new_from_slice(&key).unwrap();
-        let mut encrypted = padded.clone();
-        for block in encrypted.chunks_exact_mut(16) {
-            let block: &mut [u8; 16] = block.try_into().unwrap();
-            cipher.encrypt_block(block.into());
-        }
-
-        let b64 = STANDARD.encode(&encrypted);
+        let b64 = encode_resp_data(plain, ts, "185Hcomic3PAPP7R").unwrap();
         let decoded = decode_resp_data(&b64, ts, "185Hcomic3PAPP7R").unwrap();
-        assert_eq!(decoded, String::from_utf8_lossy(&plain));
+        assert_eq!(decoded, plain);
+    }
+
+    #[test]
+    fn decode_no_ts_uses_empty_prefix_not_zero() {
+        let secret = "diosfjckwpqpdfjkvnqjsik";
+        let plain = r#"{"Server":["www.cdngwc.cc","www.cdnhjk.net"]}"#;
+        let b64 = encode_resp_data_no_ts(plain, secret).unwrap();
+
+        // 必须用空前缀密钥解开，而用 ts=0 会因密钥不同而失败
+        assert_eq!(decode_resp_data_no_ts(&b64, secret).unwrap(), plain);
+        assert!(decode_resp_data(&b64, 0, secret).is_err());
     }
 
     #[test]

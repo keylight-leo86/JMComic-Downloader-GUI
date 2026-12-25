@@ -7,15 +7,15 @@
 
 #![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 
 use jmcomic_dl::config::{self, ClientKind, ImageFormat, Kind};
 use jmcomic_dl::download::{self, JobSpec};
-use jmcomic_dl::events::{log, LogSink, Progress, StopFlag, Summary};
+use jmcomic_dl::events::{log_err, log_ok, LogEvent, LogSink, Progress, StopFlag, Summary};
 use jmcomic_dl::option;
 use jmcomic_dl::settings::Settings;
 
@@ -111,7 +111,6 @@ fn attach_parent_console_if_needed() {
 
     unsafe {
         let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-        // 若 stdout 已被管道/文件重定向则保持原句柄；仅在交互终端无句柄时附着父控制台
         if stdout == 0 || stdout == INVALID_HANDLE_VALUE {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
@@ -264,17 +263,38 @@ fn run_headless(cli: Cli) -> i32 {
     spec.photo_concurrency = spec.photo_concurrency.clamp(1, config::MAX_PHOTO_THREADS);
     spec.album_concurrency = spec.album_concurrency.clamp(1, config::MAX_ALBUM_THREADS);
 
-    let log_file = cli.log_file.clone();
-    let sink: LogSink = Arc::new(move |line: String| {
-        println!("{line}");
-        let _ = std::io::stdout().flush();
-        if let Some(path) = &log_file {
-            if let Ok(mut file) = std::fs::OpenOptions::new()
+    // 一次性打开缓冲日志文件句柄并复用，避免高并发下逐行重新打开/关闭文件
+    let log_writer = match &cli.log_file {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            match std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(path)
             {
-                let _ = writeln!(file, "{line}");
+                Ok(file) => Some(Arc::new(Mutex::new(BufWriter::new(file)))),
+                Err(err) => {
+                    eprintln!("无法打开日志文件 {}: {err}", path.display());
+                    return 1;
+                }
+            }
+        }
+        None => None,
+    };
+
+    let writer_for_sink = log_writer.clone();
+    let sink: LogSink = Arc::new(move |ev: LogEvent| {
+        let line = ev.formatted();
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+        if let Some(writer) = &writer_for_sink {
+            if let Ok(mut guard) = writer.lock() {
+                let _ = writeln!(guard, "{line}");
+                let _ = guard.flush();
             }
         }
     });
@@ -294,12 +314,18 @@ fn run_headless(cli: Cli) -> i32 {
     let stop = StopFlag::new();
     let summary = runtime.block_on(download::run(spec, sink.clone(), stop, progress));
 
-    report(&sink, &summary)
+    let code = report(&sink, &summary);
+    if let Some(writer) = &log_writer {
+        if let Ok(mut guard) = writer.lock() {
+            let _ = guard.flush();
+        }
+    }
+    code
 }
 
 fn report(sink: &LogSink, summary: &Summary) -> i32 {
     if summary.failures.is_empty() {
-        log(
+        log_ok(
             sink,
             format!(
                 "完成：本子 {}，章节 {}，图片 {}，PDF {}。",
@@ -309,7 +335,7 @@ fn report(sink: &LogSink, summary: &Summary) -> i32 {
         return 0;
     }
 
-    log(
+    log_err(
         sink,
         format!(
             "存在 {} 项失败（本子 {}，章节 {}，图片 {}，PDF {}）。",
@@ -321,7 +347,7 @@ fn report(sink: &LogSink, summary: &Summary) -> i32 {
         ),
     );
     for failure in summary.failures.iter().take(50) {
-        log(sink, format!("  {}：{}", failure.scope, failure.error));
+        log_err(sink, format!("  {}：{}", failure.scope, failure.error));
     }
     2
 }

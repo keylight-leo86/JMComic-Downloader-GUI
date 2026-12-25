@@ -1,19 +1,21 @@
-//! 禁漫客户端：域名管理、请求重试、API 解密、图片下载。
+//! 禁漫客户端：域名管理、请求重试、协作取消中断、API 解密、图片 CDN 均衡分流下载。
 //!
 //! 对应 Python 版 `jm_client_impl.py` + `jm_client_interface.py`。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
 use crate::config::{self, secret, ClientKind};
 use crate::crypto;
 use crate::error::{brief, JmError, Result};
-use crate::events::{log, LogSink};
+use crate::events::{log, log_warn, LogSink, StopFlag};
 use crate::html_client;
 use crate::http::build_http_client;
 use crate::types::{pick_image_domain, Album, Episode, Photo};
@@ -28,6 +30,7 @@ pub struct JmClient {
     kind: ClientKind,
     http: reqwest::Client,
     sink: LogSink,
+    stop: StopFlag,
     retry: u32,
     /// 域名列表用 Arc 缓存，请求路径上只做一次引用计数，避免反复分配字符串。
     domains: RwLock<Arc<Vec<String>>>,
@@ -41,6 +44,8 @@ pub struct JmClient {
     image_headers: HeaderMap,
     app_version: RwLock<String>,
     scramble_cache: Mutex<HashMap<String, String>>,
+    /// 本子详情缓存：在「章节模式」批量下载同一本子的多章时避免重复请求 `/album`。
+    album_cache: Mutex<HashMap<String, Album>>,
 }
 
 impl JmClient {
@@ -53,6 +58,7 @@ impl JmClient {
         proxy: &str,
         retry: u32,
         sink: LogSink,
+        stop: StopFlag,
         domains_override: Option<Vec<String>>,
         image_domains_override: Option<Vec<String>>,
     ) -> Result<Arc<Self>> {
@@ -109,6 +115,7 @@ impl JmClient {
             kind,
             http,
             sink,
+            stop,
             retry,
             domains: RwLock::new(Arc::new(domains)),
             domain_cursor: AtomicUsize::new(0),
@@ -119,14 +126,49 @@ impl JmClient {
             image_headers,
             app_version: RwLock::new(config::APP_VERSION_API_FALLBACK.to_string()),
             scramble_cache: Mutex::new(HashMap::new()),
+            album_cache: Mutex::new(HashMap::new()),
         });
 
-        client.bootstrap(pinned).await;
+        client.bootstrap(pinned).await?;
         Ok(client)
     }
 
     pub fn kind(&self) -> ClientKind {
         self.kind
+    }
+
+    /// 在执行异步操作期间同步监听停止信号；一旦用户点击“停止”立即返回 `JmError::Cancelled`。
+    async fn run_cancellable<T>(&self, fut: impl Future<Output = Result<T>>) -> Result<T> {
+        if self.stop.is_stopped() {
+            return Err(JmError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(JmError::Cancelled),
+            res = fut => res,
+        }
+    }
+
+    /// 可被停止信号即时唤醒的退避等待。
+    async fn sleep_cancellable(&self, duration: Duration) -> Result<()> {
+        if self.stop.is_stopped() {
+            return Err(JmError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(JmError::Cancelled),
+            _ = tokio::time::sleep(duration) => Ok(()),
+        }
+    }
+
+    /// 防并发回绕游标推进：只有游标仍停在 `observed` 时才前移 1 位，避免 32 个并发任务同时失败把游标绕回坏节点。
+    fn advance_cursor_once(cursor: &AtomicUsize, observed: usize) {
+        let _ = cursor.compare_exchange(
+            observed,
+            observed.wrapping_add(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     /// 当前接口域名列表（Arc 共享，克隆开销极小）。
@@ -143,12 +185,15 @@ impl JmClient {
         }
     }
 
-    /// 启动时初始化：刷新域名、获取 cookies（API 客户端）。
-    async fn bootstrap(&self, pinned_domains: bool) {
+    /// 启动时初始化：刷新域名、获取 cookies（API 客户端），全程可被“停止”即时中断。
+    async fn bootstrap(&self, pinned_domains: bool) -> Result<()> {
+        if self.stop.is_stopped() {
+            return Err(JmError::Cancelled);
+        }
         match self.kind {
             ClientKind::Api => {
                 if !pinned_domains {
-                    if let Some(list) = self.fetch_latest_api_domains().await {
+                    if let Some(list) = self.fetch_latest_api_domains().await? {
                         if !list.is_empty() {
                             self.set_domains(list.clone());
                             log(
@@ -158,7 +203,6 @@ impl JmClient {
                         }
                     }
                 }
-                // 移动端接口要求携带 cookies，/setting 同时返回最新的 APP 版本号
                 match self.setting().await {
                     Ok(version) => {
                         let changed = self.update_app_version(&version);
@@ -171,8 +215,9 @@ impl JmClient {
                             },
                         );
                     }
+                    Err(JmError::Cancelled) => return Err(JmError::Cancelled),
                     Err(err) => {
-                        log(
+                        log_warn(
                             &self.sink,
                             format!("初始化 /setting 失败，继续使用默认配置：{}", brief(&err)),
                         );
@@ -181,7 +226,7 @@ impl JmClient {
             }
             ClientKind::Html => {
                 if !pinned_domains {
-                    if let Some(list) = self.fetch_html_domains().await {
+                    if let Some(list) = self.fetch_html_domains().await? {
                         if !list.is_empty() {
                             self.set_domains(list.clone());
                             log(&self.sink, format!("网页端可用域名：{}", list.join(", ")));
@@ -190,38 +235,49 @@ impl JmClient {
                 }
             }
         }
+        Ok(())
     }
 
     // ---------------------------------------------------------------------
     // 域名自动更新
     // ---------------------------------------------------------------------
 
-    async fn fetch_latest_api_domains(&self) -> Option<Vec<String>> {
+    async fn fetch_latest_api_domains(&self) -> Result<Option<Vec<String>>> {
         for url in config::API_DOMAIN_SERVER_LIST {
-            let fetched = tokio::time::timeout(Duration::from_secs(5), async {
-                let resp = self.http.get(*url).send().await.ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                resp.text().await.ok()
-            })
-            .await
-            .ok()
-            .flatten();
-
-            let Some(text) = fetched else { continue };
-            let mut trimmed = text.trim_start_matches(|c: char| !c.is_ascii());
-            // 去掉开头所有非 ascii 字符（与 Python 版一致）
-            while !trimmed.is_empty() && !trimmed.starts_with(|c: char| c.is_ascii()) {
-                trimmed = &trimmed[trimmed.len()..];
+            if self.stop.is_stopped() {
+                return Err(JmError::Cancelled);
             }
+            let fetch_fut = async {
+                let timed = tokio::time::timeout(Duration::from_secs(5), async {
+                    let resp = self.http.get(*url).send().await.ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    resp.text().await.ok()
+                })
+                .await
+                .ok()
+                .flatten();
+                Ok(timed)
+            };
+            let Some(text) = self.run_cancellable(fetch_fut).await? else {
+                continue;
+            };
+
+            let trimmed = text.trim_start_matches(|c: char| !c.is_ascii()).trim();
             if trimmed.is_empty() {
                 continue;
             }
 
-            let decoded =
-                crypto::decode_resp_data_no_ts(trimmed, secret::API_DOMAIN_SERVER_SECRET).ok()?;
-            let value: Value = serde_json::from_str(&decoded).ok()?;
+            // 注意：单个节点解密或 JSON 解析失败时应继续尝试下一个备用节点，不能提前用 `?` 退出整个列表
+            let Ok(decoded) =
+                crypto::decode_resp_data_no_ts(trimmed, secret::API_DOMAIN_SERVER_SECRET)
+            else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&decoded) else {
+                continue;
+            };
             let servers: Vec<String> = value
                 .get("Server")
                 .and_then(|s| s.as_array())
@@ -233,54 +289,62 @@ impl JmClient {
                 })
                 .unwrap_or_default();
             if !servers.is_empty() {
-                return Some(servers);
+                return Ok(Some(servers));
             }
         }
-        None
+        Ok(None)
     }
 
-    async fn fetch_html_domains(&self) -> Option<Vec<String>> {
+    async fn fetch_html_domains(&self) -> Result<Option<Vec<String>>> {
         let mut list: Vec<String> = Vec::new();
 
         let headers = header_map(config::html_headers(config::DEFAULT_HTML_DOMAINS[0]));
-        let redirect = tokio::time::timeout(Duration::from_secs(8), async {
-            let resp = self
-                .http
-                .get(config::JM_REDIRECT_URL)
-                .headers(headers.clone())
-                .send()
-                .await
-                .ok()?;
-            Some(resp.url().to_string())
-        })
-        .await
-        .ok()
-        .flatten();
+        let redirect_fut = async {
+            let timed = tokio::time::timeout(Duration::from_secs(6), async {
+                let resp = self
+                    .http
+                    .get(config::JM_REDIRECT_URL)
+                    .headers(headers.clone())
+                    .send()
+                    .await
+                    .ok()?;
+                Some(resp.url().to_string())
+            })
+            .await
+            .ok()
+            .flatten();
+            Ok(timed)
+        };
 
-        if let Some(url) = redirect {
+        if let Some(url) = self.run_cancellable(redirect_fut).await? {
             if let Some(host) = html_client::host_from_url(&url) {
-                list.push(host);
+                if !host.contains("jm365.work") {
+                    list.push(host);
+                }
             }
         }
 
-        let pub_html = tokio::time::timeout(Duration::from_secs(8), async {
-            let resp = self
-                .http
-                .get(config::JM_PUB_URL)
-                .headers(headers)
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            resp.text().await.ok()
-        })
-        .await
-        .ok()
-        .flatten();
+        let pub_fut = async {
+            let timed = tokio::time::timeout(Duration::from_secs(6), async {
+                let resp = self
+                    .http
+                    .get(config::JM_PUB_URL)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                resp.text().await.ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            Ok(timed)
+        };
 
-        if let Some(html) = pub_html {
+        if let Some(html) = self.run_cancellable(pub_fut).await? {
             for domain in html_client::extract_domain_list(&html) {
                 if !list.contains(&domain) {
                     list.push(domain);
@@ -289,9 +353,9 @@ impl JmClient {
         }
 
         if list.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(list)
+            Ok(Some(list))
         }
     }
 
@@ -328,7 +392,9 @@ impl JmClient {
         headers
     }
 
-    /// 带域名轮换 + 重试的文本请求。
+    /// 带域名轮换 + 重试 + 停止中断的文本请求。
+    ///
+    /// 若收到明确 `404`（资源不存在），不再在同一域名上反复退避重试，最多快速向下一个备用域名确认一次即止。
     async fn request_text(
         &self,
         path: &str,
@@ -341,11 +407,12 @@ impl JmClient {
         }
 
         let per_domain = self.retry as usize + 1;
-        let start = self.domain_cursor.load(Ordering::Relaxed);
-        let mut last_error = String::new();
+        let observed_cursor = self.domain_cursor.load(Ordering::Relaxed);
+        let mut last_error: Option<JmError> = None;
+        let mut missing_checks = 0usize;
 
         for round in 0..domains.len() {
-            let index = (start + round) % domains.len();
+            let index = (observed_cursor + round) % domains.len();
             let domain = domains[index].clone();
 
             for attempt in 0..per_domain {
@@ -356,7 +423,7 @@ impl JmClient {
                 let headers = self.api_headers(&token, &tokenparam);
 
                 if attempt > 0 || round > 0 {
-                    log(
+                    log_warn(
                         &self.sink,
                         format!(
                             "重试接口请求：域名=[{domain}] 次数=[{}/{}] 路径=[{}]",
@@ -367,23 +434,39 @@ impl JmClient {
                     );
                 }
 
-                match self.get_text_once(&url, headers, expect_json).await {
+                match self
+                    .run_cancellable(self.get_text_once(&url, headers, expect_json))
+                    .await
+                {
                     Ok(text) => return Ok((text, ts)),
+                    Err(JmError::Cancelled) => return Err(JmError::Cancelled),
+                    Err(err) if err.is_missing() => {
+                        missing_checks += 1;
+                        last_error = Some(err);
+                        // 404 明确不存在：跳过同域名无意义退避；最多换 1 个备用域名复核一次
+                        if missing_checks >= 2 || round + 1 >= domains.len() {
+                            return Err(last_error.unwrap());
+                        }
+                        break;
+                    }
                     Err(err) => {
-                        last_error = brief(&err);
+                        last_error = Some(err);
                         if attempt + 1 < per_domain {
-                            tokio::time::sleep(backoff(attempt as usize)).await;
+                            self.sleep_cancellable(backoff(attempt)).await?;
                         }
                     }
                 }
             }
 
-            // 当前域名彻底失败，游标前移，让后续请求优先用下一个域名
-            self.domain_cursor.fetch_add(1, Ordering::Relaxed);
+            Self::advance_cursor_once(&self.domain_cursor, observed_cursor + round);
         }
 
+        let detail = last_error
+            .as_ref()
+            .map(brief)
+            .unwrap_or_else(|| "未知网络错误".to_string());
         Err(JmError::Msg(format!(
-            "请求重试全部失败：{path}；最后错误：{last_error}"
+            "请求重试全部失败：{path}；最后错误：{detail}"
         )))
     }
 
@@ -399,6 +482,9 @@ impl JmClient {
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             let preview: String = body.chars().take(200).collect();
+            if status.as_u16() == 404 {
+                return JmError::missing(format!("HTTP 404 {url}: {preview}"));
+            }
             let desc = config::error_status_desc(status.as_u16())
                 .map(|d| format!("，原因: [{d}]"))
                 .unwrap_or_default();
@@ -419,7 +505,6 @@ impl JmClient {
         if expect_json {
             let first = text.chars().find(|c| !c.is_whitespace()).unwrap_or(' ');
             if first != '{' {
-                // 命中封禁 / 内部错误提示
                 for (content, reason) in config::ERROR_RESPONSE_TEXT {
                     if text.contains(content) {
                         return Err(JmError::Msg(format!("{reason}（{content}）")));
@@ -435,7 +520,7 @@ impl JmClient {
         Ok(text)
     }
 
-    /// 网页端页面请求（无 token，带浏览器 headers）。
+    /// 网页端页面请求（无 token，带浏览器 headers，支持停止中断与 404 快速收敛）。
     async fn request_html(&self, path: &str) -> Result<String> {
         let domains = self.domains();
         if domains.is_empty() {
@@ -443,30 +528,59 @@ impl JmClient {
         }
 
         let per_domain = self.retry as usize + 1;
-        let mut last_error = String::new();
+        let observed_cursor = self.domain_cursor.load(Ordering::Relaxed);
+        let mut last_error: Option<JmError> = None;
+        let mut missing_checks = 0usize;
 
         for round in 0..domains.len() {
-            let index = (self.domain_cursor.load(Ordering::Relaxed) + round) % domains.len();
+            let index = (observed_cursor + round) % domains.len();
             let domain = domains[index].clone();
             let url = config::join_url(&domain, path);
             let headers = header_map(config::html_headers(&domain));
 
             for attempt in 0..per_domain {
-                match self.get_text_once(&url, headers.clone(), false).await {
+                if attempt > 0 || round > 0 {
+                    log_warn(
+                        &self.sink,
+                        format!(
+                            "重试网页请求：域名=[{domain}] 次数=[{}/{}] 路径=[{}]",
+                            attempt + 1,
+                            per_domain,
+                            path
+                        ),
+                    );
+                }
+                match self
+                    .run_cancellable(self.get_text_once(&url, headers.clone(), false))
+                    .await
+                {
                     Ok(text) => return Ok(text),
+                    Err(JmError::Cancelled) => return Err(JmError::Cancelled),
+                    Err(err) if err.is_missing() => {
+                        missing_checks += 1;
+                        last_error = Some(err);
+                        if missing_checks >= 2 || round + 1 >= domains.len() {
+                            return Err(last_error.unwrap());
+                        }
+                        break;
+                    }
                     Err(err) => {
-                        last_error = brief(&err);
+                        last_error = Some(err);
                         if attempt + 1 < per_domain {
-                            tokio::time::sleep(backoff(attempt as usize)).await;
+                            self.sleep_cancellable(backoff(attempt)).await?;
                         }
                     }
                 }
             }
-            self.domain_cursor.fetch_add(1, Ordering::Relaxed);
+            Self::advance_cursor_once(&self.domain_cursor, observed_cursor + round);
         }
 
+        let detail = last_error
+            .as_ref()
+            .map(brief)
+            .unwrap_or_else(|| "未知网络错误".to_string());
         Err(JmError::Msg(format!(
-            "网页请求重试全部失败：{path}；最后错误：{last_error}"
+            "网页请求重试全部失败：{path}；最后错误：{detail}"
         )))
     }
 
@@ -475,7 +589,10 @@ impl JmClient {
     // ---------------------------------------------------------------------
 
     pub async fn album(&self, id: &str) -> Result<Album> {
-        match self.kind {
+        if let Some(cached) = self.album_cache_get(id) {
+            return Ok(cached);
+        }
+        let album = match self.kind {
             ClientKind::Api => {
                 let (text, ts) = self
                     .request_text(&format!("/album?id={id}"), secret::APP_TOKEN_SECRET, true)
@@ -484,16 +601,34 @@ impl JmClient {
                 if !has_name(&value) {
                     return JmError::missing(format!("本子 {id}"));
                 }
-                album_from_json(&value)
+                album_from_json(&value)?
             }
             ClientKind::Html => {
                 let html = self.request_html(&format!("/album/{id}")).await?;
-                html_client::parse_album_html(&html)
+                html_client::parse_album_html(&html)?
             }
+        };
+        self.album_cache_put(&album);
+        Ok(album)
+    }
+
+    fn album_cache_get(&self, id: &str) -> Option<Album> {
+        self.album_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(id).cloned())
+    }
+
+    fn album_cache_put(&self, album: &Album) {
+        if let Ok(mut cache) = self.album_cache.lock() {
+            cache.insert(album.id.clone(), album.clone());
         }
     }
 
     pub async fn photo_detail(&self, id: &str, album_hint: Option<Album>) -> Result<Photo> {
+        if let Some(album) = &album_hint {
+            self.album_cache_put(album);
+        }
         match self.kind {
             ClientKind::Api => {
                 let (text, ts) = self
@@ -511,7 +646,6 @@ impl JmClient {
                     photo.album = Some(album);
                 }
 
-                // 两个附加请求并发执行（Python 版默认是串行）
                 let (scramble, album_result) =
                     tokio::join!(self.scramble_id(&photo.id, &album_id), async {
                         if need_album {
@@ -562,8 +696,9 @@ impl JmClient {
 
         let scramble = match result {
             Ok((text, _)) => extract_scramble_id(&text),
+            Err(JmError::Cancelled) => return Err(JmError::Cancelled),
             Err(err) => {
-                log(
+                log_warn(
                     &self.sink,
                     format!("获取 scramble_id 失败，使用默认值：{}", brief(&err)),
                 );
@@ -609,7 +744,7 @@ impl JmClient {
     // 图片
     // ---------------------------------------------------------------------
 
-    /// 下载单张图片；失败时轮换 CDN 域名，并尝试带 `?v=` 参数的地址。
+    /// 下载单张图片：按图片序号均衡分流到多个 CDN，失败时横向遍历全部候选 CDN 并尝试 `?v=` 破缓存。
     pub async fn fetch_image(&self, photo: &Photo, index: usize) -> Result<Vec<u8>> {
         let available: Arc<Vec<String>> = self
             .image_domains
@@ -617,8 +752,6 @@ impl JmClient {
             .map(|list| list.clone())
             .unwrap_or_else(|_| Arc::new(Vec::new()));
 
-        // 候选域名：用户显式指定时只用指定列表；否则接口返回的域名优先。
-        // 起点按图片序号轮换，把大量图片均匀分摊到多个 CDN。
         let mut candidates: Vec<&str> = Vec::with_capacity(available.len() + 1);
         if self.image_pinned {
             candidates.extend(available.iter().map(String::as_str));
@@ -637,61 +770,74 @@ impl JmClient {
             candidates.push(pick_image_domain(index));
         }
 
-        let start = self.image_cursor.load(Ordering::Relaxed) % candidates.len();
+        // 按图片序号 + 全局游标分流，把高并发请求均匀摊到全部可用 CDN；
+        // 若是网页端返回了特定章节专属域名（不在默认池内），第 0 次优先用该域名，其余按序号轮转。
+        let observed_cursor = self.image_cursor.load(Ordering::Relaxed);
+        let custom_photo_cdn = !self.image_pinned
+            && !photo.image_domain.is_empty()
+            && !available.iter().any(|d| d == &photo.image_domain);
+        let start = if custom_photo_cdn {
+            0
+        } else {
+            observed_cursor.wrapping_add(index) % candidates.len()
+        };
         let ordered: Vec<&str> = candidates[start..]
             .iter()
             .chain(candidates[..start].iter())
             .copied()
             .collect();
 
-        let mut last_error = String::new();
+        // 横向优先策略：第一轮快速扫过所有候选 CDN（不卡死在前 2 个坏节点），第二轮附带 `?v=ts` 重试
+        let total_budget = ((self.retry as usize + 1).max(ordered.len())).clamp(1, 12);
+        let rounds = (self.retry as usize + 1).clamp(1, 3);
         let mut attempts = 0usize;
-        let max_attempts = (self.retry as usize + 2).clamp(2, 10);
+        let mut last_error = String::new();
 
-        'outer: for (position, domain) in ordered.iter().enumerate() {
-            for attempt in 0..=self.retry.min(3) {
-                if attempts >= max_attempts {
+        'outer: for round in 0..rounds {
+            for (position, domain) in ordered.iter().enumerate() {
+                if attempts >= total_budget {
                     break 'outer;
                 }
                 attempts += 1;
 
                 let base = photo.image_url_with_domain(index, domain);
-                let url = if attempt == 0 {
+                let url = if round == 0 {
                     base
                 } else {
                     format!("{base}?v={}", crypto::now_ts())
                 };
 
-                match self.get_image_once(&url).await {
+                match self.run_cancellable(self.get_image_once(&url)).await {
                     Ok(bytes) if !bytes.is_empty() => {
-                        if !is_probably_image(&bytes) {
-                            last_error = format!("响应不是图片数据: {url}");
-                        } else {
+                        if is_probably_image(&bytes) {
                             return Ok(bytes);
                         }
+                        last_error = format!("响应不是图片数据: {url}");
                     }
                     Ok(_) => last_error = format!("图片响应为空: {url}"),
+                    Err(JmError::Cancelled) => return Err(JmError::Cancelled),
                     Err(err) => last_error = brief(&err),
                 }
 
-                tokio::time::sleep(backoff(attempt as usize)).await;
-            }
+                if round == 0 && position + 1 < ordered.len() && attempts < total_budget {
+                    log_warn(
+                        &self.sink,
+                        format!(
+                            "图片 CDN 切换：{domain} → {} ({}/{})",
+                            ordered[position + 1],
+                            position + 2,
+                            ordered.len()
+                        ),
+                    );
+                }
 
-            if position + 1 < ordered.len() {
-                log(
-                    &self.sink,
-                    format!(
-                        "图片 CDN 切换：{domain} → {} ({}/{})",
-                        ordered[position + 1],
-                        position + 2,
-                        ordered.len()
-                    ),
-                );
+                if attempts < total_budget {
+                    self.sleep_cancellable(backoff(round)).await?;
+                }
             }
         }
 
-        // 记录一次游标推进，让后续图片优先使用其它域名
-        self.image_cursor.fetch_add(1, Ordering::Relaxed);
+        Self::advance_cursor_once(&self.image_cursor, observed_cursor);
 
         Err(JmError::Msg(format!(
             "图片下载失败：章节 {} 第 {} 张；最后错误：{last_error}",
@@ -717,18 +863,21 @@ impl JmClient {
 
     /// 测试用：直接访问一个 URL 并返回文本。
     pub async fn plain_text(&self, url: &str) -> Result<String> {
-        let resp = self
-            .http
-            .get(url)
-            .headers(header_map(config::html_headers(
-                config::DEFAULT_HTML_DOMAINS[0],
-            )))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(JmError::Msg(format!("HTTP {}", resp.status().as_u16())));
-        }
-        Ok(resp.text().await?)
+        let fut = async {
+            let resp = self
+                .http
+                .get(url)
+                .headers(header_map(config::html_headers(
+                    config::DEFAULT_HTML_DOMAINS[0],
+                )))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(JmError::Msg(format!("HTTP {}", resp.status().as_u16())));
+            }
+            Ok(resp.text().await?)
+        };
+        self.run_cancellable(fut).await
     }
 }
 
@@ -745,7 +894,6 @@ fn header_map(pairs: Vec<(String, String)>) -> HeaderMap {
     headers
 }
 
-/// 预构建移动端接口的公共请求头（token 每次请求再补）。
 fn build_api_base_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (key, value) in config::app_headers() {
@@ -759,7 +907,6 @@ fn build_api_base_headers() -> HeaderMap {
     headers
 }
 
-/// 预构建图片请求头。
 fn build_image_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (key, value) in config::app_image_headers() {
@@ -796,9 +943,14 @@ fn has_name(value: &Value) -> bool {
     value.get("name").map(|n| !n.is_null()).unwrap_or(false)
 }
 
+fn scramble_id_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"var scramble_id = (\d+);").expect("valid scramble regex"))
+}
+
 fn extract_scramble_id(text: &str) -> Option<String> {
-    let re = regex::Regex::new(r"var scramble_id = (\d+);").ok()?;
-    re.captures(text)
+    scramble_id_regex()
+        .captures(text)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string())
 }
@@ -958,7 +1110,6 @@ pub fn photo_from_json(value: &Value) -> Result<Photo> {
         .and_then(|text| text.trim().parse::<i64>().ok())
         .unwrap_or(0);
 
-    // sort 来自 series 中与自身 id 匹配的条目
     let sort = value
         .get("series")
         .and_then(|v| v.as_array())
@@ -1137,5 +1288,14 @@ mod tests {
         assert!(is_probably_image(b"RIFF0000WEBPxxxx"));
         assert!(!is_probably_image(b"<html><body>"));
         assert!(!is_probably_image(b""));
+    }
+
+    #[test]
+    fn advance_cursor_prevents_concurrent_wraparound() {
+        let cursor = AtomicUsize::new(0);
+        JmClient::advance_cursor_once(&cursor, 0);
+        JmClient::advance_cursor_once(&cursor, 0);
+        JmClient::advance_cursor_once(&cursor, 0);
+        assert_eq!(cursor.load(Ordering::Relaxed), 1);
     }
 }

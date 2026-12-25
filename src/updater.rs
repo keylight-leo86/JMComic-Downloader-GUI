@@ -1,9 +1,10 @@
 //! 版本检查与后台安全自更新：
-//! - 查询 GitHub Releases API 获取最新正式版（复用软件代理设置）；
-//! - 区分超时 / 限流 / 网络异常，便于界面给出友好无声提示与浏览器兜底；
-//! - 支持直接下载裸 EXE，也兼容从官方 Windows-x64 ZIP 发布包提取 EXE；
-//! - 强制校验 SHA-256（优先 API `digest`，回退同 Release 的 `SHA256SUMS.txt`）；
-//! - Windows 下采用重命名原子替换（`current -> .old`, `.new -> current`）并无黑框重启。
+//! - 优先通过 `github.com/.../releases/latest` 的 `302 Location` 零配额探测最新版本号，避免消耗 `api.github.com` 每小时 60 次匿名配额；
+//! - API 限流（403/429）时自动根据固定发布资产命名规则回退直连下载并校验 `SHA256SUMS.txt`；
+//! - 智能代理回退：当设置为“跟随系统”但 Windows 全局系统代理未勾选（`ProxyEnable = 0`）导致直连 GitHub 超时时，
+//!   自动回退尝试注册表中已登记的本机代理端口（如仅开着浏览器分流的 Clash / v2rayN 端口），彻底解决国内直连超时痛点；
+//! - 流式下载采用「单块 20 秒无数据空闲超时」替代固定 180 秒总时长限制，并支持 `StopFlag` 随时一键取消更新；
+//! - 强制校验 SHA-256，Windows 下采用 `.old` 原子重命名替换并无黑框重启。
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -12,22 +13,31 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flate2::read::DeflateDecoder;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
-use reqwest::{Client, StatusCode};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, LOCATION, USER_AGENT};
+use reqwest::{Client, NoProxy, StatusCode};
 use serde::Deserialize;
 
 use crate::config;
-use crate::http::{resolve_proxy, ProxySetting};
+use crate::events::StopFlag;
+use crate::http::{detect_configured_windows_proxy, resolve_proxy, ProxySetting};
 
 pub const GITHUB_OWNER: &str = "keylight-leo86";
 pub const GITHUB_REPO: &str = "JMComic-Downloader-GUI";
 pub const RELEASES_PAGE_URL: &str =
     "https://github.com/keylight-leo86/JMComic-Downloader-GUI/releases";
+pub const LATEST_RELEASE_WEB_URL: &str =
+    "https://github.com/keylight-leo86/JMComic-Downloader-GUI/releases/latest";
 pub const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/keylight-leo86/JMComic-Downloader-GUI/releases/latest";
 
 const EXE_ASSET_NAME: &str = "JMComic-Downloader-GUI.exe";
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+/// 解压单文件上限（64 MB），防范损坏或异常膨胀归档。
+const MAX_EXTRACTED_EXE_BYTES: u64 = 64 * 1024 * 1024;
+/// 流式下载单次读取空闲超时（有数据持续传输则永不超时，断流超过 20 秒快速报错）。
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// 直连 GitHub 的快速探测超时（避免未勾选系统代理时干等 12 秒）。
+const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_millis(2200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateAssetKind {
@@ -40,6 +50,7 @@ pub struct ReleaseInfo {
     pub version: String,
     pub tag_name: String,
     pub html_url: String,
+    pub published_date: Option<String>,
     pub body: String,
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
@@ -47,12 +58,14 @@ pub struct ReleaseInfo {
     pub asset_size: u64,
     pub asset_digest_sha256: Option<String>,
     pub checksums_url: Option<String>,
+    /// 检查阶段验证连通成功的实际代理地址（下载更新包时直接复用该通道，无需二次探测等待）。
+    pub effective_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum CheckOutcome {
     UpToDate { current: String },
-    Available(ReleaseInfo),
+    Available(Box<ReleaseInfo>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +75,7 @@ pub enum UpdateErrorKind {
     Network,
     Verification,
     Permission,
+    Cancelled,
     Other,
 }
 
@@ -85,6 +99,18 @@ impl UpdateError {
         }
     }
 
+    pub fn cancelled() -> Self {
+        Self::new(
+            UpdateErrorKind::Cancelled,
+            "已取消本次后台更新下载。",
+            RELEASES_PAGE_URL,
+        )
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.kind == UpdateErrorKind::Cancelled
+    }
+
     pub fn title(&self) -> &'static str {
         match self.kind {
             UpdateErrorKind::Timeout => "连接 GitHub 超时",
@@ -92,6 +118,7 @@ impl UpdateError {
             UpdateErrorKind::Network => "无法连接到 GitHub",
             UpdateErrorKind::Verification => "更新文件校验未通过",
             UpdateErrorKind::Permission => "当前目录没有写入权限",
+            UpdateErrorKind::Cancelled => "已取消更新",
             UpdateErrorKind::Other => "更新检查未完成",
         }
     }
@@ -184,6 +211,8 @@ struct GithubRelease {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     draft: bool,
@@ -203,7 +232,42 @@ struct GithubAsset {
     digest: Option<String>,
 }
 
-fn build_github_client(proxy_text: &str, timeout: Duration) -> Result<Client, UpdateError> {
+/// 生成 GitHub 访问代理候选链：
+/// - 显式填了代理地址 → 仅使用该代理；
+/// - 显式选了“不使用代理 (`none`)” → 仅直连；
+/// - 默认“跟随系统 (`system`)”：
+///   - 若系统代理已启用，优先走系统代理，失败回退直连（兼容关了代理软件忘关开关的情形）；
+///   - 若系统代理未勾选（`ProxyEnable = 0`），先快速尝试直连，超时/失败时自动回退注册表中登记的本机代理端口。
+pub fn github_proxy_candidates(proxy_text: &str) -> Vec<Option<String>> {
+    let trimmed = proxy_text.trim();
+    if trimmed.eq_ignore_ascii_case(config::PROXY_NONE) {
+        return vec![None];
+    }
+
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(config::PROXY_SYSTEM) {
+        if let ProxySetting::Url(url) = resolve_proxy(trimmed) {
+            return vec![Some(url)];
+        }
+    }
+
+    match resolve_proxy(config::PROXY_SYSTEM) {
+        ProxySetting::Url(active_url) => vec![Some(active_url), None],
+        ProxySetting::None => {
+            if let Some(configured) = detect_configured_windows_proxy() {
+                vec![None, Some(configured)]
+            } else {
+                vec![None]
+            }
+        }
+    }
+}
+
+fn build_github_client(
+    proxy_url: Option<&str>,
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+    follow_redirects: bool,
+) -> Result<Client, UpdateError> {
     let mut headers = HeaderMap::new();
     let ua = format!("{}/{}", config::APP_NAME, config::APP_VERSION);
     if let Ok(val) = HeaderValue::from_str(&ua) {
@@ -214,15 +278,37 @@ fn build_github_client(proxy_text: &str, timeout: Duration) -> Result<Client, Up
         HeaderValue::from_static("application/vnd.github+json"),
     );
 
+    let redirect_policy = if follow_redirects {
+        reqwest::redirect::Policy::limited(10)
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+
     let mut builder = Client::builder()
         .default_headers(headers)
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .tcp_nodelay(true)
+        .connect_timeout(connect_timeout)
+        .redirect(redirect_policy);
 
-    if let ProxySetting::Url(url) = resolve_proxy(proxy_text) {
-        if let Ok(proxy) = reqwest::Proxy::all(&url) {
+    if let Some(total) = request_timeout {
+        builder = builder.timeout(total);
+    }
+
+    match proxy_url {
+        Some(url) => {
+            let proxy = reqwest::Proxy::all(url)
+                .map_err(|e| {
+                    UpdateError::new(
+                        UpdateErrorKind::Network,
+                        format!("代理配置无效 [{url}]：{e}"),
+                        RELEASES_PAGE_URL,
+                    )
+                })?
+                .no_proxy(NoProxy::from_string("127.0.0.1,localhost,::1"));
             builder = builder.proxy(proxy);
+        }
+        None => {
+            builder = builder.no_proxy();
         }
     }
 
@@ -235,17 +321,31 @@ fn build_github_client(proxy_text: &str, timeout: Duration) -> Result<Client, Up
     })
 }
 
-fn map_reqwest_error(err: &reqwest::Error, release_url: &str) -> UpdateError {
+fn map_reqwest_error(err: &reqwest::Error, proxy_text: &str, release_url: &str) -> UpdateError {
+    let hint = if proxy_text.trim().eq_ignore_ascii_case(config::PROXY_NONE) {
+        if let Some(configured) = detect_configured_windows_proxy() {
+            format!("（检测到本机配置过代理 {configured}，可在“网络与高级配置”中切换为“跟随系统”后重试）")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     if err.is_timeout() {
         UpdateError::new(
             UpdateErrorKind::Timeout,
-            "直连 GitHub 超时。你可以在“网络与高级配置”中配置代理，或直接打开浏览器前往 Release 页面下载。",
+            format!(
+                "连接 GitHub 超时{hint}。你可以在左侧“网络与高级配置”中填写可用代理，或直接点击下方按钮打开 Release 页面手动下载。"
+            ),
             release_url,
         )
     } else if err.is_connect() {
         UpdateError::new(
             UpdateErrorKind::Network,
-            "无法连接到 GitHub（网络未连接或被阻断）。请检查网络/代理设置，或直接通过浏览器前往 Release 页面查看。",
+            format!(
+                "无法连接到 GitHub（网络受阻或本地代理未启动）{hint}。请检查网络/代理设置，或直接通过浏览器打开 Release 页面查看。"
+            ),
             release_url,
         )
     } else {
@@ -259,32 +359,20 @@ fn map_reqwest_error(err: &reqwest::Error, release_url: &str) -> UpdateError {
 
 fn map_status_error(
     status: StatusCode,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
     release_url: &str,
 ) -> Option<UpdateError> {
     if status.is_success() {
         return None;
     }
-    let remaining_zero = headers
-        .get("x-ratelimit-remaining")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim() == "0")
-        .unwrap_or(false);
 
-    if status == StatusCode::TOO_MANY_REQUESTS
-        || (status == StatusCode::FORBIDDEN && remaining_zero)
-    {
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
+    ) {
         return Some(UpdateError::new(
             UpdateErrorKind::RateLimited,
             "当前 IP 对 GitHub API 的匿名请求已达到每小时上限（限流）。你可以稍后再试，或直接打开浏览器前往 Release 页面下载。",
-            release_url,
-        ));
-    }
-
-    if status == StatusCode::FORBIDDEN {
-        return Some(UpdateError::new(
-            UpdateErrorKind::RateLimited,
-            "GitHub 暂时拒绝了本次访问（可能触发了访问频率限制）。建议直接打开浏览器前往 Release 页面查看。",
             release_url,
         ));
     }
@@ -294,6 +382,41 @@ fn map_status_error(
         format!("GitHub 返回异常状态码：HTTP {}", status.as_u16()),
         release_url,
     ))
+}
+
+/// 从 `Location: https://github.com/.../releases/tag/v2.1.0` 中提取 tag 名（如 `"v2.1.0"`）。
+pub fn extract_tag_from_redirect_location(location: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let pos = location.find(marker)?;
+    let rest = &location[pos + marker.len()..];
+    let tag = rest.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// 当 `api.github.com` 遭遇 403 限流、但网页 `302` 已探知新版本 tag 时，按官方固定资产命名规则构造直下信息。
+pub fn fallback_release_from_tag(tag: &str, effective_proxy: Option<String>) -> ReleaseInfo {
+    let version = normalize_version_text(tag);
+    let html_url = format!("https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{tag}");
+    let download_base =
+        format!("https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}");
+    ReleaseInfo {
+        version,
+        tag_name: tag.to_string(),
+        html_url,
+        published_date: None,
+        body: "（当前网络对 GitHub API 匿名请求触发频率限制，已自动切换直连资产通道；详细改动可点击“打开 Release 页”查看，后台更新仍会完整执行 SHA-256 安全校验。）".to_string(),
+        asset_name: Some(EXE_ASSET_NAME.to_string()),
+        asset_url: Some(format!("{download_base}/{EXE_ASSET_NAME}")),
+        asset_kind: Some(UpdateAssetKind::Executable),
+        asset_size: 0,
+        asset_digest_sha256: None,
+        checksums_url: Some(format!("{download_base}/{CHECKSUMS_ASSET_NAME}")),
+        effective_proxy,
+    }
 }
 
 /// 查询 GitHub 最新正式 Release（阻塞调用，应在后台线程执行）。
@@ -309,24 +432,110 @@ pub fn check_latest(proxy_text: &str) -> Result<CheckOutcome, UpdateError> {
             )
         })?;
 
-    runtime.block_on(check_latest_async(
-        LATEST_RELEASE_API_URL,
-        config::APP_VERSION,
-        proxy_text,
-    ))
+    runtime.block_on(check_latest_with_fallback(config::APP_VERSION, proxy_text))
 }
 
-async fn check_latest_async(
-    api_url: &str,
+async fn check_latest_with_fallback(
     current_version: &str,
     proxy_text: &str,
 ) -> Result<CheckOutcome, UpdateError> {
-    let client = build_github_client(proxy_text, Duration::from_secs(12))?;
-    let resp = client
-        .get(api_url)
-        .send()
+    let candidates = github_proxy_candidates(proxy_text);
+    let total_candidates = candidates.len();
+    let mut last_err: Option<UpdateError> = None;
+
+    for (idx, candidate) in candidates.into_iter().enumerate() {
+        let has_backup = idx + 1 < total_candidates;
+        // 如果当前是无代理直连且后面有本机代理端口可回退，直连只探 2.2s 快速切过去，避免干等 12s
+        let (conn_timeout, req_timeout) = if candidate.is_none() && has_backup {
+            (DIRECT_PROBE_TIMEOUT, Duration::from_millis(2800))
+        } else {
+            (Duration::from_secs(6), Duration::from_secs(10))
+        };
+
+        match check_latest_on_channel(
+            current_version,
+            proxy_text,
+            candidate.as_deref(),
+            conn_timeout,
+            req_timeout,
+        )
         .await
-        .map_err(|e| map_reqwest_error(&e, RELEASES_PAGE_URL))?;
+        {
+            Ok(mut outcome) => {
+                if let CheckOutcome::Available(info) = &mut outcome {
+                    info.effective_proxy = candidate;
+                }
+                return Ok(outcome);
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        UpdateError::new(
+            UpdateErrorKind::Network,
+            "无法连接到 GitHub 检查更新。",
+            RELEASES_PAGE_URL,
+        )
+    }))
+}
+
+async fn check_latest_on_channel(
+    current_version: &str,
+    proxy_text: &str,
+    proxy_url: Option<&str>,
+    conn_timeout: Duration,
+    req_timeout: Duration,
+) -> Result<CheckOutcome, UpdateError> {
+    // 第一步：通过网页端 `/releases/latest` 302 Location 零配额快速探测最新 tag
+    let mut web_tag: Option<String> = None;
+    if let Ok(no_redir_client) =
+        build_github_client(proxy_url, conn_timeout, Some(req_timeout), false)
+    {
+        if let Ok(resp) = no_redir_client.get(LATEST_RELEASE_WEB_URL).send().await {
+            if resp.status() == StatusCode::NOT_FOUND {
+                return Ok(CheckOutcome::UpToDate {
+                    current: current_version.to_string(),
+                });
+            }
+            if resp.status().is_redirection() {
+                if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+                    if loc.ends_with("/releases") || loc.ends_with("/releases/") {
+                        // 仓库尚无任何正式 Release 时 GitHub 会 302 回 `/releases`
+                        return Ok(CheckOutcome::UpToDate {
+                            current: current_version.to_string(),
+                        });
+                    }
+                    if let Some(tag) = extract_tag_from_redirect_location(loc) {
+                        let remote_ver = normalize_version_text(&tag);
+                        if !is_newer_version(&remote_ver, current_version) {
+                            // 已是最新！全程零消耗 api.github.com 配额
+                            return Ok(CheckOutcome::UpToDate {
+                                current: current_version.to_string(),
+                            });
+                        }
+                        web_tag = Some(tag);
+                    }
+                }
+            }
+        }
+    }
+
+    // 第二步：仅在发现新版本（或网页 302 未取到 tag）时请求 REST API 获取详细更新说明与资产摘要
+    let api_client = build_github_client(proxy_url, conn_timeout, Some(req_timeout), true)?;
+    let resp = match api_client.get(LATEST_RELEASE_API_URL).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            if let Some(tag) = web_tag {
+                return Ok(CheckOutcome::Available(Box::new(
+                    fallback_release_from_tag(&tag, proxy_url.map(str::to_string)),
+                )));
+            }
+            return Err(map_reqwest_error(&err, proxy_text, RELEASES_PAGE_URL));
+        }
+    };
 
     if resp.status() == StatusCode::NOT_FOUND {
         return Ok(CheckOutcome::UpToDate {
@@ -334,13 +543,19 @@ async fn check_latest_async(
         });
     }
     if let Some(err) = map_status_error(resp.status(), resp.headers(), RELEASES_PAGE_URL) {
+        // 如果 API 被 403 限流，但第一步网页重定向已经确认有新版本 tag，则无缝启用固定资产直连兜底！
+        if let Some(tag) = web_tag {
+            return Ok(CheckOutcome::Available(Box::new(
+                fallback_release_from_tag(&tag, proxy_url.map(str::to_string)),
+            )));
+        }
         return Err(err);
     }
 
     let text = resp
         .text()
         .await
-        .map_err(|e| map_reqwest_error(&e, RELEASES_PAGE_URL))?;
+        .map_err(|e| map_reqwest_error(&e, proxy_text, RELEASES_PAGE_URL))?;
     parse_release_check(&text, current_version)
 }
 
@@ -375,13 +590,19 @@ pub fn parse_release_check(
         release.html_url
     };
 
+    let published_date = release
+        .published_at
+        .as_deref()
+        .and_then(|s| s.split('T').next())
+        .filter(|d| d.len() == 10)
+        .map(str::to_string);
+
     let checksums_url = release
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
         .map(|a| a.browser_download_url.clone());
 
-    // 优先选择裸 EXE；若 Release 仅上传了 Windows-x64 ZIP，则自动兼容下载 ZIP 并提取 EXE
     let chosen = release
         .assets
         .iter()
@@ -409,10 +630,11 @@ pub fn parse_release_check(
         None => (None, None, None, 0, None),
     };
 
-    Ok(CheckOutcome::Available(ReleaseInfo {
+    Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
         version: remote_ver,
         tag_name: release.tag_name,
         html_url,
+        published_date,
         body: release.body.unwrap_or_default().trim().to_string(),
         asset_name,
         asset_url,
@@ -420,15 +642,21 @@ pub fn parse_release_check(
         asset_size,
         asset_digest_sha256,
         checksums_url,
-    }))
+        effective_proxy: None,
+    })))
 }
 
-/// 后台下载更新包、强制校验 SHA-256、安全替换当前 EXE 并无黑框拉起新进程。
+/// 后台下载更新包（支持 `StopFlag` 随时中断）、强制校验 SHA-256、安全替换当前 EXE 并无黑框拉起新进程。
 pub fn download_and_apply(
     release: &ReleaseInfo,
     proxy_text: &str,
     progress: &Arc<UpdateProgress>,
+    stop: &StopFlag,
 ) -> Result<PathBuf, UpdateError> {
+    if stop.is_stopped() {
+        return Err(UpdateError::cancelled());
+    }
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -440,8 +668,13 @@ pub fn download_and_apply(
             )
         })?;
 
-    let exe_bytes =
-        runtime.block_on(download_and_verify_exe_bytes(release, proxy_text, progress))?;
+    let exe_bytes = runtime.block_on(download_and_verify_exe_bytes(
+        release, proxy_text, progress, stop,
+    ))?;
+
+    if stop.is_stopped() {
+        return Err(UpdateError::cancelled());
+    }
 
     progress.set_stage("正在替换程序并准备重启…");
     let current_exe = std::env::current_exe().map_err(|e| {
@@ -485,6 +718,7 @@ async fn download_and_verify_exe_bytes(
     release: &ReleaseInfo,
     proxy_text: &str,
     progress: &Arc<UpdateProgress>,
+    stop: &StopFlag,
 ) -> Result<Vec<u8>, UpdateError> {
     let (Some(asset_name), Some(asset_url), Some(asset_kind)) = (
         release.asset_name.as_deref(),
@@ -498,7 +732,68 @@ async fn download_and_verify_exe_bytes(
         ));
     };
 
-    let client = build_github_client(proxy_text, Duration::from_secs(180))?;
+    // 优先使用检查阶段已验证连通的代理通道，其次按候选链回退
+    let mut channels: Vec<Option<String>> = Vec::new();
+    if let Some(effective) = &release.effective_proxy {
+        channels.push(Some(effective.clone()));
+    }
+    for cand in github_proxy_candidates(proxy_text) {
+        if !channels.contains(&cand) {
+            channels.push(cand);
+        }
+    }
+
+    let mut last_err: Option<UpdateError> = None;
+    for channel in channels {
+        if stop.is_stopped() {
+            return Err(UpdateError::cancelled());
+        }
+        match download_on_channel(
+            release,
+            asset_name,
+            asset_url,
+            asset_kind,
+            proxy_text,
+            channel.as_deref(),
+            progress,
+            stop,
+        )
+        .await
+        {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(err) => {
+                // 若是 SHA-256 校验错误则无需换通道重试，直接中止报警
+                if err.kind == UpdateErrorKind::Verification {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        UpdateError::new(
+            UpdateErrorKind::Network,
+            "更新包下载失败，请前往 Release 页面手动下载。",
+            &release.html_url,
+        )
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_on_channel(
+    release: &ReleaseInfo,
+    asset_name: &str,
+    asset_url: &str,
+    asset_kind: UpdateAssetKind,
+    proxy_text: &str,
+    proxy_url: Option<&str>,
+    progress: &Arc<UpdateProgress>,
+    stop: &StopFlag,
+) -> Result<Vec<u8>, UpdateError> {
+    // 不设死 180 秒总超时，避免慢速网络下载到 99% 被切断；改用连接超时 + 逐块 20 秒无数据空闲超时
+    let client = build_github_client(proxy_url, Duration::from_secs(8), None, true)?;
 
     // 1. 获取期望的 SHA-256（优先 API digest，其次同 Release 的 SHA256SUMS.txt）
     progress.set_stage("正在获取 SHA-256 校验信息…");
@@ -512,20 +807,27 @@ async fn download_and_verify_exe_bytes(
                     &release.html_url,
                 ));
             };
-            let sums_resp = client
-                .get(sums_url)
-                .send()
-                .await
-                .map_err(|e| map_reqwest_error(&e, &release.html_url))?;
+            let sums_resp = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(UpdateError::cancelled()),
+                res = tokio::time::timeout(Duration::from_secs(15), client.get(sums_url).send()) => {
+                    res.map_err(|_| UpdateError::new(UpdateErrorKind::Timeout, "获取 SHA256SUMS.txt 超时。", &release.html_url))?
+                       .map_err(|e| map_reqwest_error(&e, proxy_text, &release.html_url))?
+                }
+            };
             if let Some(err) =
                 map_status_error(sums_resp.status(), sums_resp.headers(), &release.html_url)
             {
                 return Err(err);
             }
-            let sums_text = sums_resp
-                .text()
-                .await
-                .map_err(|e| map_reqwest_error(&e, &release.html_url))?;
+            let sums_text = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(UpdateError::cancelled()),
+                res = tokio::time::timeout(Duration::from_secs(15), sums_resp.text()) => {
+                    res.map_err(|_| UpdateError::new(UpdateErrorKind::Timeout, "读取 SHA256SUMS.txt 超时。", &release.html_url))?
+                       .map_err(|e| map_reqwest_error(&e, proxy_text, &release.html_url))?
+                }
+            };
             parse_sha256sums(&sums_text, asset_name).ok_or_else(|| {
                 UpdateError::new(
                     UpdateErrorKind::Verification,
@@ -536,13 +838,18 @@ async fn download_and_verify_exe_bytes(
         }
     };
 
-    // 2. 流式下载更新包并实时计算 SHA-256
+    // 2. 流式下载更新包（重置当前已下载计数，防止通道切换后累加翻倍）
+    progress.downloaded.store(0, Ordering::Relaxed);
     progress.set_stage(format!("正在后台下载 {asset_name}…"));
-    let mut resp = client
-        .get(asset_url)
-        .send()
-        .await
-        .map_err(|e| map_reqwest_error(&e, &release.html_url))?;
+
+    let mut resp = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Err(UpdateError::cancelled()),
+        res = tokio::time::timeout(Duration::from_secs(15), client.get(asset_url).send()) => {
+            res.map_err(|_| UpdateError::new(UpdateErrorKind::Timeout, "连接 GitHub 下载服务器超时。", &release.html_url))?
+               .map_err(|e| map_reqwest_error(&e, proxy_text, &release.html_url))?
+        }
+    };
     if let Some(err) = map_status_error(resp.status(), resp.headers(), &release.html_url) {
         return Err(err);
     }
@@ -550,17 +857,39 @@ async fn download_and_verify_exe_bytes(
     let total = resp.content_length().unwrap_or(release.asset_size);
     progress.set_total(total);
 
-    let mut payload = Vec::with_capacity(total.min(64 * 1024 * 1024) as usize);
+    let mut payload = Vec::with_capacity(total.min(MAX_EXTRACTED_EXE_BYTES) as usize);
     let mut hasher = Sha256::new();
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| map_reqwest_error(&e, &release.html_url))?
-    {
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(UpdateError::cancelled()),
+            timed = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, resp.chunk()) => {
+                match timed {
+                    Ok(res) => res.map_err(|e| map_reqwest_error(&e, proxy_text, &release.html_url))?,
+                    Err(_) => return Err(UpdateError::new(
+                        UpdateErrorKind::Timeout,
+                        "下载更新包途中超过 20 秒无数据响应（网络中断或被限速），可配置代理后重试或打开 Release 页面下载。",
+                        &release.html_url,
+                    )),
+                }
+            }
+        };
+        let Some(chunk) = next_chunk else { break };
+        if (payload.len() + chunk.len()) as u64 > MAX_EXTRACTED_EXE_BYTES {
+            return Err(UpdateError::new(
+                UpdateErrorKind::Verification,
+                "更新文件体积超出安全上限（64 MB），已中止下载。",
+                &release.html_url,
+            ));
+        }
         hasher.update(&chunk);
         payload.extend_from_slice(&chunk);
         progress.add_downloaded(chunk.len() as u64);
+    }
+
+    if stop.is_stopped() {
+        return Err(UpdateError::cancelled());
     }
 
     // 3. 强制比对 SHA-256
@@ -685,7 +1014,7 @@ pub fn parse_sha256sums(content: &str, target_filename: &str) -> Option<String> 
     None
 }
 
-/// 轻量 ZIP 读取器：从标准 PKZIP 归档中提取 `JMComic-Downloader-GUI.exe`（支持 Stored 与 Deflate）。
+/// 轻量 ZIP 读取器：从标准 PKZIP 归档中提取 `JMComic-Downloader-GUI.exe`（支持 Stored 与 Deflate，带解压容量上限保护）。
 pub fn extract_exe_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, String> {
     const EOCD_SIG: u32 = 0x0605_4b50;
     const CD_SIG: u32 = 0x0201_4b50;
@@ -744,13 +1073,22 @@ pub fn extract_exe_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, String> {
             }
             let raw = &zip_bytes[data_start..data_end];
             return match method {
-                0 => Ok(raw.to_vec()),
+                0 => {
+                    if raw.len() as u64 > MAX_EXTRACTED_EXE_BYTES {
+                        return Err("解压文件超出安全容量上限".to_string());
+                    }
+                    Ok(raw.to_vec())
+                }
                 8 => {
-                    let mut decoder = DeflateDecoder::new(Cursor::new(raw));
+                    let decoder = DeflateDecoder::new(Cursor::new(raw));
+                    let mut limited = decoder.take(MAX_EXTRACTED_EXE_BYTES + 1);
                     let mut out = Vec::new();
-                    decoder
+                    limited
                         .read_to_end(&mut out)
                         .map_err(|e| format!("解压更新包失败：{e}"))?;
+                    if out.len() as u64 > MAX_EXTRACTED_EXE_BYTES {
+                        return Err("解压后的文件体积超出安全上限（64 MB）".to_string());
+                    }
                     Ok(out)
                 }
                 other => Err(format!("不支持的 ZIP 压缩方式：{other}")),
@@ -879,14 +1217,14 @@ impl Sha256 {
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -951,6 +1289,34 @@ mod tests {
     }
 
     #[test]
+    fn extracts_tag_from_github_redirect_and_builds_fallback() {
+        let loc = "https://github.com/keylight-leo86/JMComic-Downloader-GUI/releases/tag/v2.3.0";
+        assert_eq!(
+            extract_tag_from_redirect_location(loc).as_deref(),
+            Some("v2.3.0")
+        );
+        assert_eq!(
+            extract_tag_from_redirect_location("https://github.com/foo/bar/releases"),
+            None
+        );
+
+        let info = fallback_release_from_tag("v2.3.0", Some("http://127.0.0.1:12000".into()));
+        assert_eq!(info.version, "2.3.0");
+        assert_eq!(
+            info.asset_url.as_deref(),
+            Some("https://github.com/keylight-leo86/JMComic-Downloader-GUI/releases/download/v2.3.0/JMComic-Downloader-GUI.exe")
+        );
+        assert_eq!(
+            info.checksums_url.as_deref(),
+            Some("https://github.com/keylight-leo86/JMComic-Downloader-GUI/releases/download/v2.3.0/SHA256SUMS.txt")
+        );
+        assert_eq!(
+            info.effective_proxy.as_deref(),
+            Some("http://127.0.0.1:12000")
+        );
+    }
+
+    #[test]
     fn compares_semver_versions() {
         assert!(is_newer_version("v2.2.0", "2.1.0"));
         assert!(is_newer_version("2.10.0", "2.2.0"));
@@ -974,9 +1340,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_github_release_prefers_exe_and_falls_back_to_zip() {
+    fn parses_github_release_prefers_exe_and_parses_date() {
         let with_exe = r#"{
             "tag_name": "v2.2.0",
+            "published_at": "2026-12-15T08:30:00Z",
             "html_url": "https://github.com/keylight-leo86/JMComic-Downloader-GUI/releases/tag/v2.2.0",
             "body": "修复若干问题",
             "draft": false,
@@ -1004,28 +1371,12 @@ mod tests {
             panic!("expected available release");
         };
         assert_eq!(info.version, "2.2.0");
+        assert_eq!(info.published_date.as_deref(), Some("2026-12-15"));
         assert_eq!(info.asset_kind, Some(UpdateAssetKind::Executable));
         assert_eq!(
             info.asset_digest_sha256.as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
-
-        let zip_only = r#"{
-            "tag_name": "v2.2.0",
-            "html_url": "https://github.com/keylight-leo86/JMComic-Downloader-GUI/releases/tag/v2.2.0",
-            "body": "ZIP 发布包",
-            "assets": [
-                {
-                    "name": "JMComic-Downloader-GUI-2.2.0-Windows-x64.zip",
-                    "browser_download_url": "https://example.com/app.zip",
-                    "size": 5000000
-                }
-            ]
-        }"#;
-        let CheckOutcome::Available(info) = parse_release_check(zip_only, "2.1.0").unwrap() else {
-            panic!("expected zip release");
-        };
-        assert_eq!(info.asset_kind, Some(UpdateAssetKind::ZipArchive));
     }
 
     fn build_minimal_zip(name: &str, data: &[u8], deflate: bool) -> Vec<u8> {

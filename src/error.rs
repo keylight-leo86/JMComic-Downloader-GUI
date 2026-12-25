@@ -20,6 +20,9 @@ pub enum JmError {
     #[error("资源不存在或已下架: {0}")]
     Missing(String),
 
+    #[error("任务已停止")]
+    Cancelled,
+
     #[error("{0}")]
     Msg(String),
 }
@@ -32,11 +35,19 @@ impl JmError {
     pub fn missing<T>(text: impl Into<String>) -> Result<T> {
         Err(JmError::Missing(text.into()))
     }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, JmError::Cancelled)
+    }
+
+    pub fn is_missing(&self) -> bool {
+        matches!(self, JmError::Missing(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, JmError>;
 
-/// 只保留 ASCII 可打印字符的安全错误描述（避免日志出现控制字符）。
+/// 保留单行可打印字符的安全错误描述（避免日志出现控制字符或换行断裂）。
 pub fn brief(err: &JmError) -> String {
     let text = err.to_string();
     let mut out = String::with_capacity(text.len());

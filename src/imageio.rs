@@ -1,18 +1,22 @@
-//! 图片下载后的处理：禁漫竖切解密、格式转换、落盘、PDF 页源解析。
+//! 图片下载后的处理：禁漫竖切解密、透明背景白底合成、格式转换、原子落盘、PDF 页源解析。
 //!
 //! 与 Python 版相比的关键优化：
 //! - 无需解密且格式未变时**直接写原始字节**，不再走解码/重编码（更快且真正无损）；
-//! - 需要解密时只做一次 RGB 解码 + 一次编码；
+//! - 采用 `.part` 临时文件 + 原子重命名落盘，杜绝崩溃/断电留下半截坏图污染断点续传缓存；
+//! - 带透明通道的 PNG / WebP / GIF 自动合成到白底，避免转 RGB 后透明背景变纯黑；
 //! - JPEG 保留原始字节供 PDF 以 `DCTDecode` 嵌入。
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use image::{ExtendedColorType, ImageEncoder, RgbImage};
+use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage};
 
 use crate::config::{SCRAMBLE_268850, SCRAMBLE_421926};
 use crate::crypto::md5_hex;
 use crate::error::{JmError, Result};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 已保存图片的信息。
 #[derive(Debug, Clone)]
@@ -120,15 +124,32 @@ fn encode_webp(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 解码任意图片为 RGB8。
-///
-/// 说明：曾尝试用 libwebp / libmozjpeg 的原生实现，实测在本项目负载下
-/// 并无收益（libwebp 解码同速、编码慢一个数量级；mozjpeg 编码慢 10 倍），
-/// 因此统一使用纯 Rust 实现，构建时也不需要 C 工具链。
+/// 解码任意图片为 RGB8；若原图含透明通道（RGBA / LA），自动合成到纯白背景上，防止透明区域变纯黑。
 pub fn decode_rgb(bytes: &[u8]) -> Result<RgbImage> {
     let decoded =
         image::load_from_memory(bytes).map_err(|e| JmError::Image(format!("图片解码失败: {e}")))?;
-    Ok(decoded.to_rgb8())
+    if decoded.color().has_alpha() {
+        let rgba = decoded.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let mut rgb = RgbImage::new(width, height);
+        for (src, dst) in rgba.pixels().zip(rgb.pixels_mut()) {
+            let a = src[3] as u16;
+            if a == 255 {
+                *dst = Rgb([src[0], src[1], src[2]]);
+            } else if a == 0 {
+                *dst = Rgb([255, 255, 255]);
+            } else {
+                let inv = 255 - a;
+                let r = ((src[0] as u16 * a + 255 * inv + 127) / 255) as u8;
+                let g = ((src[1] as u16 * a + 255 * inv + 127) / 255) as u8;
+                let b = ((src[2] as u16 * a + 255 * inv + 127) / 255) as u8;
+                *dst = Rgb([r, g, b]);
+            }
+        }
+        Ok(rgb)
+    } else {
+        Ok(decoded.to_rgb8())
+    }
 }
 
 /// 判断文件后缀与真实图片格式是否一致（用于决定能否直接写原始字节）。
@@ -143,11 +164,65 @@ fn suffix_matches_format(suffix: &str, format: image::ImageFormat) -> bool {
     }
 }
 
-/// 保存一张图片。
+/// 快速检查磁盘上的缓存图片是否具备合法文件头且非空（排除中断残留的损坏空壳文件）。
+pub fn is_valid_cached_image(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 12 {
+        return false;
+    }
+    let mut head = [0u8; 12];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let jpeg = head.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let png = head.starts_with(&[0x89, b'P', b'N', b'G']);
+    let gif = head.starts_with(b"GIF8");
+    let webp = &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP";
+    jpeg || png || gif || webp
+}
+
+/// 原子写入图片文件：先写入同目录唯一 `.part` 临时文件，完成后原子重命名替换目标路径。
+fn write_atomic(target: &Path, data: &[u8]) -> Result<()> {
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "image".to_string());
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = target.with_file_name(format!(".{file_name}.{}.{seq}.part", std::process::id()));
+
+    std::fs::write(&temp, data).map_err(|e| {
+        JmError::Io(std::io::Error::new(
+            e.kind(),
+            format!("写入图片临时文件失败 {}: {e}", temp.display()),
+        ))
+    })?;
+
+    if let Err(err) = std::fs::rename(&temp, target) {
+        if target.exists() {
+            let _ = std::fs::remove_file(target);
+        }
+        if let Err(second) = std::fs::rename(&temp, target) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(JmError::Io(std::io::Error::new(
+                err.kind(),
+                format!("替换图片文件失败 {}: {second}", target.display()),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 保存一张图片（原子落盘）。
 ///
 /// - `source_suffix`：图片 URL 的后缀（例如 `.webp`）
 /// - `target_suffix`：实际要保存的后缀（可能因“统一格式”设置而不同）
 /// - `decode_enabled`：是否执行禁漫解密（gif 不处理）
+#[allow(clippy::too_many_arguments)]
 pub fn save_image(
     bytes: &[u8],
     source_suffix: &str,
@@ -178,7 +253,7 @@ pub fn save_image(
         })?;
     }
 
-    // 快速路径：无需解密且格式未变 → 直接写原始字节
+    // 快速路径：无需解密且格式未变 → 直接原子写原始字节
     if num == 0 && same_suffix {
         let reader = image::ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
@@ -186,15 +261,9 @@ pub fn save_image(
         let detected = reader
             .format()
             .ok_or_else(|| JmError::Image("响应不是可识别的图片格式".to_string()))?;
-        // 实际内容与目标后缀一致时才直写，避免服务端返回与扩展名不符的图片
         if suffix_matches_format(target_suffix, detected) {
             let (width, height) = reader.into_dimensions().unwrap_or((0, 0));
-            std::fs::write(target, bytes).map_err(|e| {
-                JmError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("写入图片失败 {}: {e}", target.display()),
-                ))
-            })?;
+            write_atomic(target, bytes)?;
             return Ok(SavedImage {
                 path: target.to_path_buf(),
                 width,
@@ -219,12 +288,7 @@ pub fn save_image(
         encode_rgb_image(rgb.as_raw(), width, height, target_suffix)?
     };
 
-    std::fs::write(target, &encoded).map_err(|e| {
-        JmError::Io(std::io::Error::new(
-            e.kind(),
-            format!("写入图片失败 {}: {e}", target.display()),
-        ))
-    })?;
+    write_atomic(target, &encoded)?;
 
     Ok(SavedImage {
         path: target.to_path_buf(),
@@ -259,7 +323,6 @@ pub fn parse_jpeg(bytes: &[u8]) -> Option<JpegHeader> {
             continue;
         }
 
-        // 跳过连续的 0xFF 填充
         let mut marker_pos = index + 1;
         while marker_pos < bytes.len() && bytes[marker_pos] == 0xFF {
             marker_pos += 1;
@@ -395,7 +458,6 @@ pub fn exif_rotation(orientation: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgb;
 
     #[test]
     fn descramble_num_thresholds() {
@@ -409,7 +471,6 @@ mod tests {
 
     #[test]
     fn descramble_reverses_bands() {
-        // 4 行，num=2 → 输出应为 [2,3,0,1]
         let img = RgbImage::from_fn(1, 4, |_x, y| Rgb([y as u8, y as u8, y as u8]));
         let out = descramble_rgb(&img, 2);
         let values: Vec<u8> = out.pixels().map(|p| p[0]).collect();
@@ -418,9 +479,6 @@ mod tests {
 
     #[test]
     fn descramble_handles_remainder() {
-        // 5 行，num=2：step=2, over=1
-        // i=0: y_src=5-2-1=2, dst=0, rows=3 → copy 2,3,4 → 0,1,2
-        // i=1: y_src=5-4-1=0, dst=2+1=3, rows=2 → copy 0,1 → 3,4
         let img = RgbImage::from_fn(1, 5, |_x, y| Rgb([y as u8, 0, 0]));
         let out = descramble_rgb(&img, 2);
         let values: Vec<u8> = out.pixels().map(|p| p[0]).collect();
@@ -428,7 +486,28 @@ mod tests {
     }
 
     #[test]
-    fn fast_path_preserves_original_bytes() {
+    fn transparent_png_composites_onto_white_not_black() {
+        let rgba = image::RgbaImage::from_fn(2, 1, |x, _y| {
+            if x == 0 {
+                // 全透明像素（RGB 虽为 0，但合成后应为纯白）
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                // 不透明黑色线条
+                image::Rgba([0, 0, 0, 255])
+            }
+        });
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(rgba.as_raw(), 2, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let rgb = decode_rgb(&png).unwrap();
+        assert_eq!(rgb.get_pixel(0, 0), &Rgb([255, 255, 255]));
+        assert_eq!(rgb.get_pixel(1, 0), &Rgb([0, 0, 0]));
+    }
+
+    #[test]
+    fn fast_path_preserves_original_bytes_and_leaves_no_part_file() {
         let img = RgbImage::from_fn(8, 8, |x, y| Rgb([(x * 8) as u8, (y * 8) as u8, 0]));
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 88)
@@ -443,7 +522,15 @@ mod tests {
         assert_eq!(saved.width, 8);
         assert_eq!(saved.height, 8);
         assert_eq!(std::fs::read(&target).unwrap(), jpeg);
+        assert!(is_valid_cached_image(&target));
         assert!(!saved.descrambled);
+
+        let parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(parts.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -470,7 +557,6 @@ mod tests {
 
     #[test]
     fn mismatch_between_suffix_and_content_is_reencoded() {
-        // 服务端返回 PNG 内容，但 URL/目标后缀都是 .jpg → 不应直接写原始字节
         let img = RgbImage::from_fn(5, 5, |x, _y| Rgb([(x * 40) as u8, 20, 30]));
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png)
@@ -525,6 +611,7 @@ mod tests {
             false
         )
         .is_err());
+        assert!(!is_valid_cached_image(&target));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

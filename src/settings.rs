@@ -1,4 +1,4 @@
-//! 设置持久化（与 Python 版共用同一个 settings.json 路径）。
+//! 设置持久化（与 Python 版共用同一个 settings.json 路径，采用临时文件原子写入）。
 
 use std::path::{Path, PathBuf};
 
@@ -17,8 +17,13 @@ pub const DEFAULT_UI_SCALE: f32 = 1.0;
 pub const MIN_UI_SCALE: f32 = 0.8;
 pub const MAX_UI_SCALE: f32 = 2.0;
 
-/// 缩放基准：100% 直接对齐 Windows 原生 DPI（zoom_factor = 1.0），保证字体像素级锐利；
-/// 视觉大小由控件与字号本身决定，避免非整数缩放倍率造成文字发虚。
+/// 兼顾舒展排版与 1080p 屏幕的默认窗口尺寸与最小尺寸（逻辑点）。
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
+pub const MIN_WINDOW_WIDTH: f32 = 960.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 620.0;
+
+/// 缩放基准：100% 直接对齐 Windows 原生 DPI（zoom_factor = 1.0），保证字体像素级锐利。
 pub const UI_BASE_SCALE: f32 = 1.0;
 
 /// 把缩放值收敛到合法范围，并按 5% 对齐。
@@ -101,6 +106,15 @@ pub struct Settings {
     pub ui_scale: f32,
     /// 启动时自动静默检查新版本
     pub auto_check_update: bool,
+    /// 用户选择暂不提醒的目标版本号（手动点击“检查更新”时仍会展示）
+    pub skipped_version: String,
+    /// 「下载与并发」折叠状态（默认折叠，首屏完整露出全部 4 张功能卡片）
+    pub settings_expanded: bool,
+    /// 「网络与高级配置」折叠状态
+    pub network_expanded: Option<bool>,
+    /// 记忆上次窗口宽高（逻辑点）
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
 }
 
 impl Default for Settings {
@@ -119,6 +133,11 @@ impl Default for Settings {
             theme: "auto".to_string(),
             ui_scale: DEFAULT_UI_SCALE,
             auto_check_update: true,
+            skipped_version: String::new(),
+            settings_expanded: false,
+            network_expanded: None,
+            window_width: None,
+            window_height: None,
         }
     }
 }
@@ -184,15 +203,34 @@ impl Settings {
         };
 
         self.ui_scale = normalize_ui_scale(self.ui_scale);
+
+        self.window_width = self
+            .window_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(MIN_WINDOW_WIDTH, 3840.0));
+        self.window_height = self
+            .window_height
+            .filter(|h| h.is_finite())
+            .map(|h| h.clamp(MIN_WINDOW_HEIGHT, 2400.0));
     }
 
+    /// 原子保存配置文件：先写同目录 `.tmp` 再替换，防止异常断电损坏 `settings.json`。
     pub fn save(&self) -> std::io::Result<()> {
         let path = settings_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string());
-        std::fs::write(path, text)
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, &text)?;
+        if std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            if let Err(err) = std::fs::rename(&temp, &path) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// 初始保存位置（兼容旧设置：默认目录跟随当前 EXE）。
@@ -306,6 +344,8 @@ mod tests {
             image_threads: 9999,
             photo_threads: 0,
             album_threads: 100,
+            window_width: Some(300.0),
+            window_height: Some(200.0),
             ..Default::default()
         };
         settings.normalize();
@@ -314,6 +354,8 @@ mod tests {
         assert_eq!(settings.image_threads, MAX_IMAGE_THREADS);
         assert_eq!(settings.photo_threads, 1);
         assert_eq!(settings.album_threads, MAX_ALBUM_THREADS);
+        assert_eq!(settings.window_width, Some(MIN_WINDOW_WIDTH));
+        assert_eq!(settings.window_height, Some(MIN_WINDOW_HEIGHT));
     }
 
     #[test]

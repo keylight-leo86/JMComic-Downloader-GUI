@@ -1,11 +1,47 @@
-//! 界面视觉主题：浅色/深色双调色板、Win11 强调色适配、清晰字体加载与矢量图标绘制。
+//! 界面视觉主题：浅色/深色双调色板、Win11 强调色适配、舒展字号与字间距辅助、中英文基线对齐与矢量图标绘制。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, FontTweak, RichText, Stroke};
 
 use crate::win_theme::{SystemAppearance, ThemeMode};
+
+const SEMIBOLD_FAMILY_NAME: &str = "ui-semibold";
+
+/// 全界面默认字间距（逻辑像素），让 100% 缩放下的中文与中英混排呼吸感舒展、不拥挤。
+pub const LETTER_SPACING_BODY: f32 = 0.55;
+pub const LETTER_SPACING_TITLE: f32 = 0.75;
+
+/// 半粗体字体族：西文与数字采用 `Segoe UI Semibold` 提供层次感，
+/// 中文仍采用笔画清爽开阔的 `微软雅黑 Regular`（避免 Windows 粗体雅黑在小字号下笔画粘连发闷）。
+pub fn semibold_family() -> FontFamily {
+    FontFamily::Name(SEMIBOLD_FAMILY_NAME.into())
+}
+
+pub fn semibold_font(size: f32) -> FontId {
+    FontId::new(size.round(), semibold_family())
+}
+
+/// 生成带舒适字间距、跟随控件状态自动着色的常规文本（用于下拉菜单项、标准按钮等，选中高亮时可自动反白）。
+pub fn spaced_plain(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text)
+        .font(FontId::proportional(size.round()))
+        .extra_letter_spacing(LETTER_SPACING_BODY)
+}
+
+/// 生成带舒适字间距的指定颜色常规文本。
+pub fn spaced_text(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    spaced_plain(text, size).color(color)
+}
+
+/// 生成带舒适字间距的重点/标题文本（西文半粗体 + 中文清爽常规体）。
+pub fn title_text(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(semibold_font(size))
+        .extra_letter_spacing(LETTER_SPACING_TITLE)
+        .color(color)
+}
 
 /// 界面调色板（浅色 / 深色两套，强调色自动跟随系统设置）。
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +78,6 @@ impl Palette {
     }
 
     pub fn light(accent: (u8, u8, u8)) -> Self {
-        // 浅色下适当压深过亮的强调色，保证按钮与白字对比度清晰通透
         let raw_accent = rgb(accent);
         let accent = if luminance(raw_accent) > 165.0 {
             blend(raw_accent, Color32::from_rgb(0x0b, 0x24, 0x3b), 0.16)
@@ -55,8 +90,8 @@ impl Palette {
             bg: Color32::from_rgb(0xee, 0xf1, 0xf5),
             panel: Color32::from_rgb(0xff, 0xff, 0xff),
             panel_soft: Color32::from_rgb(0xf3, 0xf5, 0xf8),
-            input_bg: Color32::from_rgb(0xff, 0xff, 0xff),
-            input_border: Color32::from_rgb(0xc8, 0xd0, 0xdc),
+            input_bg: Color32::from_rgb(0xf8, 0xfa, 0xfc),
+            input_border: Color32::from_rgb(0xc3, 0xcc, 0xd9),
             border: Color32::from_rgb(0xdc, 0xe2, 0xea),
             track_bg: Color32::from_rgb(0xe2, 0xe7, 0xef),
             text: Color32::from_rgb(0x16, 0x1a, 0x20),
@@ -83,7 +118,7 @@ impl Palette {
             bg: Color32::from_rgb(0x19, 0x1b, 0x20),
             panel,
             panel_soft: Color32::from_rgb(0x2f, 0x33, 0x3b),
-            input_bg: Color32::from_rgb(0x1e, 0x21, 0x26),
+            input_bg: Color32::from_rgb(0x1c, 0x1f, 0x24),
             input_border: Color32::from_rgb(0x46, 0x4c, 0x57),
             border: Color32::from_rgb(0x39, 0x3e, 0x47),
             track_bg: Color32::from_rgb(0x35, 0x3a, 0x44),
@@ -136,7 +171,6 @@ fn luminance(color: Color32) -> f32 {
     0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32
 }
 
-/// 根据强调色亮度选择前景色：除极浅色外均采用纯白字，保证高对比与通透感。
 fn color_on(color: Color32) -> Color32 {
     if luminance(color) > 182.0 {
         Color32::from_rgb(0x14, 0x17, 0x1c)
@@ -145,7 +179,7 @@ fn color_on(color: Color32) -> Color32 {
     }
 }
 
-/// 应用调色板到 egui 全局视觉样式（同时写入对应 Theme 的 style，避免首帧被 eframe 覆写）。
+/// 应用调色板与舒展的 100% 基准字号/控件间距。
 pub fn apply_visuals(ctx: &egui::Context, palette: &Palette, dark: bool) {
     let mut visuals = if dark {
         egui::Visuals::dark()
@@ -158,7 +192,6 @@ pub fn apply_visuals(ctx: &egui::Context, palette: &Palette, dark: bool) {
     visuals.window_stroke = Stroke::new(1.0, palette.border);
     visuals.extreme_bg_color = palette.input_bg;
     visuals.faint_bg_color = palette.panel_soft;
-    // 不使用 override_text_color（它会把 TextEdit 的淡灰 hint_text 也强行染成深黑）
     visuals.override_text_color = None;
     visuals.hyperlink_color = palette.accent;
     visuals.selection.bg_fill = palette.accent;
@@ -190,36 +223,43 @@ pub fn apply_visuals(ctx: &egui::Context, palette: &Palette, dark: bool) {
         &mut visuals.widgets.open,
         &mut visuals.widgets.noninteractive,
     ] {
-        widget.corner_radius = CornerRadius::same(7);
+        widget.corner_radius = CornerRadius::same(8);
     }
 
     let mut style = egui::Style {
         visuals,
         ..Default::default()
     };
-    style.spacing.item_spacing = egui::vec2(10.0, 8.5);
-    style.spacing.button_padding = egui::vec2(12.0, 6.5);
+    // 放宽控件水平与垂直呼吸间距，100% 缩放下不局促
+    style.spacing.item_spacing = egui::vec2(10.5, 9.0);
+    style.spacing.button_padding = egui::vec2(13.0, 6.5);
     style.spacing.text_edit_width = 260.0;
     style.spacing.scroll = egui::style::ScrollStyle::floating();
-    style.spacing.scroll.bar_width = 6.0;
-    style.spacing.scroll.floating_width = 3.0;
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.floating_width = 4.0;
     style.spacing.scroll.foreground_color = false;
     style.interaction.selectable_labels = true;
+
+    // 100% 缩放下采用大气舒展的整数字号（16 / 15 / 14）
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        FontId::new(22.0, semibold_family()),
+    );
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(16.2, FontFamily::Proportional),
+        FontId::new(16.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(15.4, FontFamily::Proportional),
+        FontId::new(15.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(13.8, FontFamily::Proportional),
+        FontId::new(14.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Monospace,
-        egui::FontId::new(15.2, FontFamily::Monospace),
+        FontId::new(15.0, FontFamily::Monospace),
     );
 
     let theme = if dark {
@@ -273,54 +313,97 @@ pub fn draw_brand_badge(ui: &mut egui::Ui, palette: &Palette, size: f32) {
     );
 }
 
-/// 安装清晰的系统字体：优先微软雅黑（笔画扎实清晰）与 Consolas，回退等线/黑体。
+/// 安装系统字体族：
+/// - 保持汉字 `1.0` 原始字宽比例（不再压缩 `0.98`），中文统一采用笔画通透的微软雅黑常规体（避免粗体粘连挤压）；
+/// - 西文与数字使用 `Segoe UI`（常规 / Semibold），等宽优先 `Cascadia Mono`。
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    // 微软雅黑常规体（msyh.ttc index 0）在 Windows 屏幕小字号下远比等线清晰锐利
-    let cjk = load_system_font(&["msyh.ttc", "simhei.ttf", "Deng.ttf", "simfang.ttf"]);
-    let latin = load_system_font(&["segoeui.ttf"]);
-    let mono = load_system_font(&["consola.ttf", "cour.ttf"]);
+    let latin_reg = load_system_font(&["segoeui.ttf"]);
+    let latin_sb = load_system_font(&["seguisb.ttf", "segoeuib.ttf"]);
+    let cjk_reg = load_system_font(&["msyh.ttc", "Deng.ttf", "simhei.ttf", "simfang.ttf"]);
+    let mono = load_system_font(&["CascadiaMono.ttf", "consola.ttf", "cour.ttf"]);
 
-    let mut primary = Vec::new();
-    if let Some(bytes) = cjk.clone() {
-        fonts.font_data.insert(
-            "ui-cjk".to_string(),
-            Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        // 微软雅黑自带高清晰度拉丁字母与中文，放在首位可保证中英文粗细与基线完全一致
-        primary.push("ui-cjk".to_string());
-    }
-    if let Some(bytes) = latin {
+    // 保持 1.0 完整原始字宽，仅做 -0.015 极细微基线对齐
+    let cjk_tweak = FontTweak {
+        scale: 1.0,
+        y_offset_factor: -0.015,
+        y_offset: 0.0,
+        baseline_offset_factor: 0.0,
+    };
+
+    let mono_tweak = FontTweak {
+        scale: 0.98,
+        y_offset_factor: 0.0,
+        y_offset: 0.0,
+        baseline_offset_factor: 0.0,
+    };
+
+    let mut prop_chain = Vec::new();
+    if let Some(bytes) = latin_reg.clone() {
         fonts.font_data.insert(
             "ui-latin".to_string(),
             Arc::new(egui::FontData::from_owned(bytes)),
         );
-        primary.push("ui-latin".to_string());
+        prop_chain.push("ui-latin".to_string());
+    }
+    if let Some(bytes) = cjk_reg.clone() {
+        fonts.font_data.insert(
+            "ui-cjk".to_string(),
+            Arc::new(egui::FontData::from_owned(bytes).tweak(cjk_tweak)),
+        );
+        prop_chain.push("ui-cjk".to_string());
     }
 
-    let mut mono_primary = Vec::new();
+    // 半粗体族：西文/数字用 Segoe UI Semibold 提亮重点，中文复用通透不拥挤的常规雅黑
+    let mut sb_chain = Vec::new();
+    if let Some(bytes) = latin_sb.or(latin_reg) {
+        fonts.font_data.insert(
+            "ui-latin-sb".to_string(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        sb_chain.push("ui-latin-sb".to_string());
+    }
+    if cjk_reg.is_some() {
+        sb_chain.push("ui-cjk".to_string());
+    }
+
+    let mut mono_chain = Vec::new();
     if let Some(bytes) = mono {
         fonts.font_data.insert(
             "ui-mono".to_string(),
-            Arc::new(egui::FontData::from_owned(bytes)),
+            Arc::new(egui::FontData::from_owned(bytes).tweak(mono_tweak)),
         );
-        mono_primary.push("ui-mono".to_string());
+        mono_chain.push("ui-mono".to_string());
     }
-    if cjk.is_some() {
-        mono_primary.push("ui-cjk".to_string());
+    if cjk_reg.is_some() {
+        mono_chain.push("ui-cjk".to_string());
     }
 
-    if !primary.is_empty() {
+    if !prop_chain.is_empty() {
         if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
-            let mut merged = primary.clone();
+            let mut merged = prop_chain.clone();
             merged.extend(family.iter().cloned());
             *family = merged;
         }
     }
-    if !mono_primary.is_empty() {
+
+    let fallback_defaults: Vec<String> = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut sb_merged = sb_chain;
+    for item in fallback_defaults {
+        if !sb_merged.contains(&item) {
+            sb_merged.push(item);
+        }
+    }
+    fonts.families.insert(semibold_family(), sb_merged);
+
+    if !mono_chain.is_empty() {
         if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
-            let mut merged = mono_primary.clone();
+            let mut merged = mono_chain;
             merged.extend(family.iter().cloned());
             *family = merged;
         }
@@ -415,13 +498,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn installed_fonts_render_cjk_glyphs() {
+    fn installed_fonts_render_cjk_and_align_multiline_heights() {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            let width =
-                ctx.fonts(|fonts| fonts.glyph_width(&egui::FontId::proportional(16.0), '中'));
-            assert!(width > 8.0, "expected CJK glyph width > 8, got {width}");
+            let reg_w =
+                ctx.fonts(|fonts| fonts.glyph_width(&FontId::proportional(16.0), '中'));
+            assert!(reg_w > 8.0, "expected CJK glyph width > 8, got {reg_w}");
+
+            let sample = "粘贴车号或链接（支持空格、逗号、分号、换行分隔）\n例如：1455254  JM1455255\nhttps://devapp.18comic.cc/comic/detail?id=1455254";
+            let galley = ctx.fonts(|fonts| {
+                fonts.layout_no_wrap(sample.to_string(), FontId::proportional(15.0), Color32::BLACK)
+            });
+            assert_eq!(galley.rows.len(), 3);
+            let h0 = galley.rows[0].rect.height();
+            let h1 = galley.rows[1].rect.height();
+            let h2 = galley.rows[2].rect.height();
+            assert!(
+                (h0 - h2).abs() < 1.5 && (h1 - h2).abs() < 1.5,
+                "三行行高应保持一致：h0={h0}, h1={h1}, h2={h2}"
+            );
         });
     }
 }

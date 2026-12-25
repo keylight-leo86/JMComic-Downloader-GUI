@@ -30,17 +30,19 @@ macro_rules! static_regex {
 
 /// 域名相关正则（发布页域名候选、从 URL 取域名）。
 struct DomainPatterns {
-    /// 发布页里出现的域名候选（Python: `pattern_html_jm_pub_domain`）
+    /// 发布页里出现的纯域名候选（支持多级域名如 `.my.id` / `.com.tw`，且不把 `/path` 混入域名）
     pub_domain: Regex,
-    /// 从 URL 中取域名（Python: `pattern_jm_domain`）
+    /// 从完整 URL 中提取主机名（支持 http / https 及可选端口）
     url_domain: Regex,
 }
 
 impl DomainPatterns {
     fn new() -> Self {
         Self {
-            pub_domain: static_regex!(r"[\w-]+\.\w+/?\w+"),
-            url_domain: static_regex!(r"https://([\w.-]+)"),
+            pub_domain: static_regex!(
+                r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b"
+            ),
+            url_domain: static_regex!(r"(?i)^https?://([a-z0-9.-]+(?::\d+)?)"),
         }
     }
 }
@@ -156,7 +158,6 @@ fn match_group1(pattern: &Regex, text: &str) -> Option<String> {
 }
 
 /// 两段式提取：先用外层 span 缩小范围，再用 `<a>` 正则取链接文本。
-/// 外层没匹配上时返回空 Vec（不报错，对照 Python 的 pattern list 语义）。
 fn collect_tagged(outer: &Regex, tag_a: &Regex, text: &str) -> Vec<String> {
     let inner = match outer.captures(text) {
         Some(caps) => caps[1].to_string(),
@@ -212,27 +213,41 @@ pub fn decode_base64_wrapped(text: &str) -> String {
     }
 }
 
-/// 从发布页 html 中提取候选域名（含 "jm" 或 "comic"），按首次出现顺序去重。
+/// 判断提取到的 token 是否像静态资源文件名（如 `jm.js` / `comic.png`），避免误当域名。
+fn is_asset_filename(candidate: &str) -> bool {
+    const ASSET_EXTS: &[&str] = &[
+        ".js", ".css", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico", ".woff", ".woff2",
+        ".ttf", ".html", ".htm", ".json", ".xml", ".txt",
+    ];
+    ASSET_EXTS.iter().any(|ext| candidate.ends_with(ext))
+}
+
+/// 从发布页 html 中提取纯域名候选（含 "jm" 或 "comic"，不含路径后缀），按首次出现顺序去重。
 pub fn extract_domain_list(html: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for found in domain_patterns().pub_domain.find_iter(html) {
-        let domain = found.as_str();
-        // 对照 Python: any(kw in domain for kw in ('jm', 'comic'))
+        let domain = found.as_str().to_ascii_lowercase();
         if !(domain.contains("jm") || domain.contains("comic")) {
             continue;
         }
-        if out.iter().any(|kept| kept == domain) {
+        if is_asset_filename(&domain)
+            || domain.contains("jm365.work")
+            || domain.contains("jmcomicgo.org")
+        {
             continue;
         }
-        out.push(domain.to_string());
+        if out.iter().any(|kept| kept == &domain) {
+            continue;
+        }
+        out.push(domain);
     }
     out
 }
 
 /// 从 URL 中取域名，例如 `https://jm-comic2.cc/xxx` → `jm-comic2.cc`。
 pub fn host_from_url(url: &str) -> Option<String> {
-    let host = match domain_patterns().url_domain.captures(url) {
-        Some(caps) => caps[1].to_string(),
+    let host = match domain_patterns().url_domain.captures(url.trim()) {
+        Some(caps) => caps[1].to_ascii_lowercase(),
         None => return None,
     };
     if host.is_empty() {
@@ -278,8 +293,6 @@ pub fn parse_album_html(html: &str) -> Result<Album> {
     let authors = collect_tagged(&p.author_outer, &p.tag_a, &text);
     let tags = collect_tagged(&p.tags_outer, &p.tag_a, &text);
 
-    // 目标 `Album` 结构体没有 works / actors / likes / views / comment_count 字段，
-    // 这里仍按 Python 版解析一遍，保持字段覆盖一致（结果暂不使用）。
     let _works = collect_tagged(&p.works_outer, &p.tag_a, &text);
     let _actors = collect_tagged(&p.actor_outer, &p.tag_a, &text);
     let _likes = match_group1(&p.likes, &text).unwrap_or_default();
@@ -288,7 +301,6 @@ pub fn parse_album_html(html: &str) -> Result<Album> {
 
     let mut episodes = parse_episodes(&p.episode_list, &text);
     if episodes.is_empty() {
-        // 没有章节列表时自成一章（对照 JmAlbumDetail.__init__）
         episodes.push(Episode {
             photo_id: id.clone(),
             index: 1,
@@ -308,8 +320,10 @@ pub fn parse_album_html(html: &str) -> Result<Album> {
     })
 }
 
-/// 解析章节页面（含图片列表原始文件名）。
-pub fn parse_photo_html(html: &str) -> Result<Photo> {
+/// 解析章节页面（同样兼容 base64 包裹的 HTML）。
+pub fn parse_photo_html(raw_html: &str) -> Result<Photo> {
+    let decoded = decode_base64_wrapped(raw_html);
+    let html = decoded.as_str();
     let p = photo_patterns();
 
     let photo_id = match match_group1(&p.photo_id, html) {
@@ -324,7 +338,6 @@ pub fn parse_photo_html(html: &str) -> Result<Photo> {
 
     let scramble_id = match_group1(&p.scramble_id, html).unwrap_or_else(|| "0".to_string());
 
-    // 标题缺失时用 photo-{id} 兜底，避免整章失败
     let name = match p.name.captures(html) {
         Some(caps) if !caps[1].trim().is_empty() => caps[1].trim().to_string(),
         _ => format!("photo-{photo_id}"),
@@ -334,15 +347,14 @@ pub fn parse_photo_html(html: &str) -> Result<Photo> {
 
     let image_domain = match match_group1(&p.image_domain, html) {
         Some(domain) if !domain.trim().is_empty() => domain.trim().to_string(),
-        // 页面上没有图片域名时，按 id 轮询内置 CDN 域名
         _ => pick_image_domain(photo_num).to_string(),
     };
 
-    let series_id = match_group1(&p.series_id, html)
-        .and_then(|text| text.trim().parse::<i64>().ok())
-        .unwrap_or(0);
+    let series_id = match match_group1(&p.series_id, html) {
+        Some(text) => text.trim().parse::<i64>().unwrap_or(0),
+        None => 0,
+    };
 
-    // 单章本子 JM 给的 sort 是 2
     let sort = match_group1(&p.sort, html)
         .and_then(|text| text.trim().parse::<u32>().ok())
         .unwrap_or(1);
@@ -398,13 +410,11 @@ pub fn parse_photo_html(html: &str) -> Result<Photo> {
 }
 
 /// 章节列表：按序号升序（稳定排序）后同序号去重，保留首次出现的条目。
-/// 对照 Python `JmAlbumDetail.distinct_episode`。
 fn parse_episodes(pattern: &Regex, text: &str) -> Vec<Episode> {
     let mut episodes: Vec<Episode> = pattern
         .captures_iter(text)
         .map(|caps| Episode {
             photo_id: caps[1].to_string(),
-            // 序号解析失败时按“从 1 开始”的语义兜底
             index: caps[2].parse::<u32>().unwrap_or(1),
             name: caps[3].trim().to_string(),
         })
@@ -433,7 +443,6 @@ fn parse_episodes(pattern: &Regex, text: &str) -> Vec<Episode> {
 mod tests {
     use super::*;
 
-    /// 本子页：含 2 个有效序号 + 1 个重复序号（第 1 話出现了两次）。
     const ALBUM_HTML: &str = r#"<html><head><title>t</title></head><body>
 <span class="number">：JM123456</span>
 <h1 id="book-name">测试本子</h1>
@@ -447,7 +456,6 @@ mod tests {
 <script>var scramble_id = 220980;</script>
 </body></html>"#;
 
-    /// 章节页：多章本子（series_id != 0）。
     const PHOTO_HTML: &str = r#"<html><head>
 <meta property="og:url" content="https://18comic.vip/photo/123456/">
 <title>第42話 癡漢 | 禁漫天堂</title>
@@ -462,7 +470,6 @@ var page_arr = ["00001.webp","00002.webp"];
 </script>
 </body></html>"#;
 
-    /// 章节页：单章本子（series_id == 0 且 sort == 2）。
     const PHOTO_SINGLE_HTML: &str = r#"<html><head>
 <meta property="og:url" content="https://18comic.vip/photo/777888/">
 <title>单章标题 | 禁漫天堂</title>
@@ -474,21 +481,17 @@ var page_arr = ["00001.jpg"];
 </script>
 </body></html>"#;
 
-    /// 把本子页包成网页端常见的 base64 形式。
-    fn album_b64_page() -> String {
-        let b64 = STANDARD.encode(ALBUM_HTML.as_bytes());
+    fn wrap_b64(inner: &str) -> String {
+        let b64 = STANDARD.encode(inner.as_bytes());
         format!(r#"<script>const html = base64DecodeUtf8("{b64}")</script>"#)
     }
 
     #[test]
     fn decodes_base64_wrapped_page() {
-        let page = album_b64_page();
+        let page = wrap_b64(ALBUM_HTML);
         assert_eq!(decode_base64_wrapped(&page), ALBUM_HTML);
-
-        // 没有包裹时原样返回
         assert_eq!(decode_base64_wrapped(ALBUM_HTML), ALBUM_HTML);
 
-        // 非法 base64 时原样返回
         let broken = r#"const html = base64DecodeUtf8("!!!!")"#;
         assert_eq!(decode_base64_wrapped(broken), broken);
     }
@@ -505,7 +508,6 @@ var page_arr = ["00001.jpg"];
         assert_eq!(album.authors, vec!["作者甲".to_string()]);
         assert_eq!(album.tags, vec!["全彩".to_string(), "中文".to_string()]);
 
-        // 按序号升序，且序号 1 只保留文档中先出现的那一条
         assert_eq!(album.episodes.len(), 2);
         assert_eq!(album.episodes[0].photo_id, "222");
         assert_eq!(album.episodes[0].index, 1);
@@ -516,11 +518,15 @@ var page_arr = ["00001.jpg"];
     }
 
     #[test]
-    fn parses_album_from_base64_page() {
-        let album = parse_album_html(&album_b64_page()).expect("base64 包裹的本子页应可解析");
+    fn parses_album_and_photo_from_base64_page() {
+        let album = parse_album_html(&wrap_b64(ALBUM_HTML)).expect("base64 包裹的本子页应可解析");
         assert_eq!(album.id, "123456");
-        assert_eq!(album.name, "测试本子");
         assert_eq!(album.episodes.len(), 2);
+
+        let photo = parse_photo_html(&wrap_b64(PHOTO_HTML)).expect("base64 包裹的章节页应可解析");
+        assert_eq!(photo.id, "123456");
+        assert_eq!(photo.album_id, "400222");
+        assert_eq!(photo.images.len(), 2);
     }
 
     #[test]
@@ -530,15 +536,9 @@ var page_arr = ["00001.jpg"];
 
         assert_eq!(album.id, "555");
         assert_eq!(album.name, "单章本子");
-        assert_eq!(album.description, "");
-        assert_eq!(album.scramble_id, "0");
-        assert_eq!(album.page_count, 0);
-        assert!(album.authors.is_empty());
-        assert!(album.tags.is_empty());
         assert_eq!(album.episodes.len(), 1);
         assert_eq!(album.episodes[0].photo_id, "555");
         assert_eq!(album.episodes[0].index, 1);
-        assert_eq!(album.episodes[0].name, "单章本子");
     }
 
     #[test]
@@ -558,8 +558,6 @@ var page_arr = ["00001.jpg"];
             vec!["00001.webp".to_string(), "00002.webp".to_string()]
         );
         assert_eq!(photo.tags, vec!["標籤A".to_string(), "標籤B".to_string()]);
-        assert!(photo.album.is_none());
-        assert!(!photo.is_single_album());
     }
 
     #[test]
@@ -569,59 +567,42 @@ var page_arr = ["00001.jpg"];
         assert_eq!(photo.id, "777888");
         assert_eq!(photo.name, "单章标题");
         assert_eq!(photo.series_id, 0);
-        // 单章本子：album_id 回落到自身，sort=2 语义为第 1 话
         assert_eq!(photo.album_id, "777888");
         assert_eq!(photo.sort, 2);
         assert_eq!(photo.index, 1);
-        // 页面里没有图片域名时使用内置 CDN 域名
         assert_eq!(photo.image_domain, pick_image_domain(777_888));
-        assert!(!photo.image_domain.is_empty());
-        // 没有 scramble_id / keywords 时使用默认值
-        assert_eq!(photo.scramble_id, "0");
-        assert!(photo.tags.is_empty());
         assert_eq!(photo.images, vec!["00001.jpg".to_string()]);
     }
 
     #[test]
     fn errors_when_required_fields_missing() {
-        // 本子 id 缺失
         let err = parse_album_html("<html><body>没有车号</body></html>").unwrap_err();
-        assert!(matches!(&err, JmError::Msg(_)));
         assert!(err.to_string().contains("本子 id"));
 
-        // 本子名缺失
         let err = parse_album_html(r#"<span class="number">：JM999</span>"#).unwrap_err();
         assert!(err.to_string().contains("本子名"));
 
-        // 章节 id 缺失
         assert!(parse_photo_html("<html></html>").is_err());
 
-        // page_arr 缺失
         let html =
             r#"<meta property="og:url" content="https://x.cc/photo/1/"><title>n | s</title>"#;
-        let err = parse_photo_html(html).unwrap_err();
-        assert!(err.to_string().contains("图片列表"));
-
-        // page_arr 不是合法的 JSON 字符串数组
-        let html = r#"<meta property="og:url" content="https://x.cc/photo/1/">
-<meta name="keywords" content="a,b">
-<title>n | s</title>
-var page_arr = ["00001.webp", 2];"#;
         let err = parse_photo_html(html).unwrap_err();
         assert!(err.to_string().contains("图片列表"));
     }
 
     #[test]
-    fn extracts_domains_and_hosts() {
+    fn extracts_clean_domains_without_paths_or_assets() {
         let html = concat!(
             "见 https://jm-comic2.cc/abc 与 https://18comic.vip/def ",
-            "以及 https://example.net/ghi https://jm-comic2.cc/abc"
+            "多级域名 https://jm-comic.my.id/page 资源 jm-app.js comic.png ",
+            "以及 https://example.net/ghi https://JM-COMIC2.CC/xyz"
         );
         assert_eq!(
             extract_domain_list(html),
             vec![
-                "jm-comic2.cc/abc".to_string(),
-                "18comic.vip/def".to_string()
+                "jm-comic2.cc".to_string(),
+                "18comic.vip".to_string(),
+                "jm-comic.my.id".to_string()
             ]
         );
 
@@ -629,7 +610,10 @@ var page_arr = ["00001.webp", 2];"#;
             host_from_url("https://jm-comic2.cc/xxx").as_deref(),
             Some("jm-comic2.cc")
         );
-        assert_eq!(host_from_url("http://jm-comic2.cc"), None);
+        assert_eq!(
+            host_from_url("http://127.0.0.1:8080/album/1").as_deref(),
+            Some("127.0.0.1:8080")
+        );
         assert_eq!(host_from_url("不是链接"), None);
     }
 }

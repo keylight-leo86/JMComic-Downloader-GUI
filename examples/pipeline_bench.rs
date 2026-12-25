@@ -36,7 +36,7 @@ fn make_jpeg(width: u32, height: u32, quality: u8) -> Vec<u8> {
 fn prepare_fixture() -> (PathBuf, Vec<u8>, Vec<PathBuf>) {
     let dir = match std::env::var("JM_BENCH_DIR") {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
-        _ => PathBuf::from(std::env::temp_dir()).join(format!("jm_bench_{}", std::process::id())),
+        _ => std::env::temp_dir().join(format!("jm_bench_{}", std::process::id())),
     };
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::create_dir_all(dir.join("pages"));

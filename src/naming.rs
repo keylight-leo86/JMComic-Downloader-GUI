@@ -1,4 +1,4 @@
-//! 车号解析与文件名清洗（对照 `jmcomic_gui.py` 中的 `parse_ids` / `safe_pdf_stem`）。
+//! 车号解析与文件名清洗（对齐桌面端与浏览器扩展 `extractor.js` 规则）。
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -9,20 +9,34 @@ use unicode_normalization::UnicodeNormalization;
 use crate::error::{JmError, Result};
 use crate::types::{Album, Photo};
 
+/// Windows 保留设备名（无论大小写均不可直接作为文件或目录名）。
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 fn album_path_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)/(?:album|photo)/(?:\?id=)?(\d+)").expect("valid regex"))
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)/(?:album|photo|comic/detail)/(?:\?(?:id|album_id|photo_id|comic_id)=)?(\d+)",
+        )
+        .expect("valid regex")
+    })
 }
 
 fn id_query_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)[?&]id=(\d+)").expect("valid regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)[?&](?:id|album_id|photo_id|comic_id)=(\d+)").expect("valid regex")
+    })
 }
 
 /// 把用户输入拆分为去重后的车号列表，同时返回被去重的数量。
 ///
 /// 支持：`1455254`、`JM1455254`、`A1455254`、`P1455254`、
-/// `https://.../album/1455254`、`https://...?id=1455254`。
+/// `https://.../album/1455254`、`https://.../comic/detail/1455254`、
+/// `https://...?id=1455254` / `album_id=` / `photo_id=` / `comic_id=`。
 pub fn parse_ids_with_stats(raw: &str) -> Result<(Vec<String>, usize)> {
     let tokens: Vec<&str> = raw
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；'))
@@ -44,7 +58,12 @@ pub fn parse_ids_with_stats(raw: &str) -> Result<(Vec<String>, usize)> {
     for token in tokens {
         let mut value: &str = token;
 
-        if token.len() >= 2 && token[..2].eq_ignore_ascii_case("jm") {
+        if token
+            .as_bytes()
+            .get(..2)
+            .map(|prefix| prefix.eq_ignore_ascii_case(b"jm"))
+            .unwrap_or(false)
+        {
             value = &token[2..];
         } else {
             let mut chars = token.chars();
@@ -103,7 +122,17 @@ fn strip_leading_zeros(text: &str) -> String {
     }
 }
 
-/// 替换 Windows 文件名非法字符（用于目录名）。
+fn escape_reserved_win_name(mut value: String) -> String {
+    if WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|r| value.eq_ignore_ascii_case(r))
+    {
+        value.insert(0, '_');
+    }
+    value
+}
+
+/// 替换 Windows 文件名非法字符（用于目录名和中间文件名），并处理保留设备名与尾部点/空格。
 pub fn fix_windir_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
@@ -111,7 +140,8 @@ pub fn fix_windir_name(name: &str) -> String {
             || (ch as u32) < 0x20;
         out.push(if illegal { '_' } else { ch });
     }
-    out.trim().trim_end_matches(['.', ' ']).to_string()
+    let cleaned = out.trim().trim_end_matches(['.', ' ']).to_string();
+    escape_reserved_win_name(cleaned)
 }
 
 /// 清洗 PDF 文件名主体（不含后缀）。
@@ -144,17 +174,10 @@ pub fn safe_pdf_stem(value: &str, fallback: &str, max_length: usize) -> String {
         value = fallback.to_string();
     }
 
-    // Windows 保留设备名
-    const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    if RESERVED.iter().any(|r| value.eq_ignore_ascii_case(r)) {
-        value.insert(0, '_');
-    }
+    value = escape_reserved_win_name(value);
 
     let truncated: String = value.chars().take(max_length).collect();
-    let trimmed = truncated.trim_end_matches([' ', '.']).to_string();
+    let trimmed = escape_reserved_win_name(truncated.trim_end_matches([' ', '.']).to_string());
     if trimmed.is_empty() {
         fallback.to_string()
     } else {
@@ -162,12 +185,12 @@ pub fn safe_pdf_stem(value: &str, fallback: &str, max_length: usize) -> String {
     }
 }
 
-/// 生成章节对应的 PDF 文件名。
-pub fn pdf_filename_for_photo(album: &Album, photo: &Photo) -> String {
+/// 生成章节对应的 PDF 文件名主体（不含 `.pdf`）。
+pub fn pdf_stem_for_photo(album: &Album, photo: &Photo) -> String {
     let album_name = safe_pdf_stem(&album.name, &format!("JM{}", album.id), 110);
 
     if album.is_single_chapter() {
-        return format!("{album_name}.pdf");
+        return album_name;
     }
 
     let chapter_index = photo.index.max(1);
@@ -178,21 +201,53 @@ pub fn pdf_filename_for_photo(album: &Album, photo: &Photo) -> String {
         suffix.push_str(chapter_name);
     }
 
-    let stem = safe_pdf_stem(
+    safe_pdf_stem(
         &format!("{album_name} - {suffix}"),
         &format!("{album_name} - 第{chapter_index}话"),
         180,
-    );
-    format!("{stem}.pdf")
+    )
 }
 
-/// 图片所在目录名（本子标题）。
+/// 生成章节对应的默认 PDF 文件名。
+pub fn pdf_filename_for_photo(album: &Album, photo: &Photo) -> String {
+    format!("{}.pdf", pdf_stem_for_photo(album, photo))
+}
+
+/// 当发生同名不同车号冲突时，生成带车号后缀的消歧 PDF 文件名。
+pub fn pdf_disambiguated_filename(album: &Album, photo: &Photo) -> String {
+    let stem = pdf_stem_for_photo(album, photo);
+    let tag = if album.is_single_chapter() || album.id == photo.id {
+        format!("JM{}", album.id)
+    } else {
+        format!("JM{}-P{}", album.id, photo.id)
+    };
+    format!("{stem} [{tag}].pdf")
+}
+
+/// 图片所在目录名（本子标题；截断后再次清理尾部点/空格与保留名）。
 pub fn album_dir_name(album: &Album) -> String {
     let fixed = fix_windir_name(&album.name);
     if fixed.is_empty() {
         format!("JM{}", album.id)
     } else {
-        fixed.chars().take(120).collect()
+        let truncated: String = fixed.chars().take(110).collect();
+        let cleaned = escape_reserved_win_name(truncated.trim_end_matches(['.', ' ']).to_string());
+        if cleaned.is_empty() {
+            format!("JM{}", album.id)
+        } else {
+            cleaned
+        }
+    }
+}
+
+/// 带车号隔离的中间图片目录名（防止并发下载同名不同车号本子时共享或误删临时图片目录）。
+pub fn isolated_album_dir_name(album: &Album) -> String {
+    let base = album_dir_name(album);
+    let suffix = format!(" [JM{}]", album.id);
+    if base == format!("JM{}", album.id) || base.ends_with(&suffix) {
+        base
+    } else {
+        format!("{base}{suffix}")
     }
 }
 
@@ -201,7 +256,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_common_inputs() {
+    fn parses_common_and_extension_inputs() {
         assert_eq!(parse_ids("1455254").unwrap(), vec!["1455254"]);
         assert_eq!(parse_ids("JM1455254").unwrap(), vec!["1455254"]);
         assert_eq!(parse_ids("jm1455254").unwrap(), vec!["1455254"]);
@@ -211,6 +266,22 @@ mod tests {
             vec!["1455254"]
         );
         assert_eq!(
+            parse_ids("https://devapp.18comic.cc/comic/detail/1455254").unwrap(),
+            vec!["1455254"]
+        );
+        assert_eq!(
+            parse_ids("https://18comic.vip/comic/detail?foo=1&comic_id=1455254").unwrap(),
+            vec!["1455254"]
+        );
+        assert_eq!(
+            parse_ids("https://18comic.vip/album?album_id=1455254").unwrap(),
+            vec!["1455254"]
+        );
+        assert_eq!(
+            parse_ids("https://18comic.vip/photo?photo_id=98765").unwrap(),
+            vec!["98765"]
+        );
+        assert_eq!(
             parse_ids("https://18comic.vip/album/1455254/").unwrap(),
             vec!["1455254"]
         );
@@ -218,29 +289,43 @@ mod tests {
             parse_ids("1,2；3 1455254\nJM99").unwrap(),
             vec!["1", "2", "3", "1455254", "99"]
         );
-        // 去重 + 去前导零
         assert_eq!(parse_ids("01455254 1455254").unwrap(), vec!["1455254"]);
     }
 
     #[test]
-    fn rejects_garbage() {
+    fn rejects_garbage_and_non_ascii_without_panicking() {
         assert!(parse_ids("").is_err());
         assert!(parse_ids("abc").is_err());
+        assert!(parse_ids("中文车号测试").is_err());
         assert!(parse_ids("https://example.com/xxx").is_err());
     }
 
     #[test]
-    fn pdf_stem_cleans_illegal_chars() {
+    fn pdf_stem_and_dir_clean_illegal_and_reserved_names() {
         assert_eq!(safe_pdf_stem("a/b:c*?", "fb", 50), "a_b_c__");
         assert_eq!(safe_pdf_stem("   ", "fallback", 50), "fallback");
         assert_eq!(safe_pdf_stem("CON", "fb", 50), "_CON");
+        assert_eq!(fix_windir_name("NUL"), "_NUL");
         assert_eq!(safe_pdf_stem("名字  很长", "fb", 2), "名字");
-        // 全角斜杠等 NFKC 归一化
         assert_eq!(safe_pdf_stem("ＡＢＣ", "fb", 10), "ABC");
+
+        let long_trailing_dot = format!("{}.", "a".repeat(109));
+        let album = Album {
+            id: "42".into(),
+            name: long_trailing_dot,
+            authors: vec![],
+            tags: vec![],
+            description: String::new(),
+            page_count: 0,
+            scramble_id: "0".into(),
+            episodes: vec![],
+        };
+        assert!(!album_dir_name(&album).ends_with('.'));
+        assert!(isolated_album_dir_name(&album).ends_with(" [JM42]"));
     }
 
     #[test]
-    fn pdf_names_follow_album_shape() {
+    fn pdf_names_follow_album_shape_and_disambiguate() {
         let album = Album {
             id: "100".into(),
             name: "单章本子".into(),
@@ -269,6 +354,10 @@ mod tests {
             album: Some(album.clone()),
         };
         assert_eq!(pdf_filename_for_photo(&album, &photo), "单章本子.pdf");
+        assert_eq!(
+            pdf_disambiguated_filename(&album, &photo),
+            "单章本子 [JM100].pdf"
+        );
 
         let mut multi = album.clone();
         multi.episodes.push(crate::types::Episode {
@@ -277,6 +366,7 @@ mod tests {
             name: "终章".into(),
         });
         let mut photo2 = photo.clone();
+        photo2.id = "101".into();
         photo2.index = 2;
         photo2.name = "终章".into();
         assert_eq!(
